@@ -1,38 +1,43 @@
 # hasp
 
-**hasp** is a typed algebraic parser combinator library for Haskell that statically rejects ambiguity and left-recursion at compile time, fuses the lexer and parser into a single token-free deterministic state machine, and compiles via typed Template Haskell (`Code Q`) into zero-allocation unboxed Haskell parsers guaranteed to run in $O(n)$ linear time.
+**hasp** is a typed algebraic parser combinator library for Haskell. You write modular regular-expression lexers and context-free grammars using familiar combinators; at compile time, `hasp` statically checks your grammar for unambiguity and guardedness, fuses the lexer and parser into a single token-free deterministic state machine, and compiles it via typed Template Haskell (`Code Q`) into unboxed, zero-backtracking code guaranteed to run in $O(n)$ linear time.
 
-It implements the typed grammar calculus and lexer–parser fusion compiler from:
+Because lexing, tokenization, and combinator dispatch are eliminated at compile time, `hasp` achieves **multi-GB/s throughput** (up to **3.3 GB/s** on HTTP/1.1 and **1.58 GB/s** on JSON) with near-zero heap allocation—outperforming `flatparse` across every benchmark and matching or beating production C/C++ and Rust parsers such as `simdjson`, `httparse`, `serde_json`, `rust-csv`, and `winnow`.
 
-- Krishnaswami & Yallop (PLDI 2019), [*A Typed, Algebraic Approach to Parsing*](https://www.cl.cam.ac.uk/~jdy22/papers/a-typed-algebraic-approach-to-parsing.pdf) (`asp`)
-- Yallop, Xie & Krishnaswami (PLDI 2023), [*flap: A Deterministic Parser with Fused Lexing*](https://xnning.github.io/papers/pldi23flap.pdf) (`flap`)
+`hasp` implements and extends the typed grammar calculus and lexer–parser fusion compiler from:
+
+- Neelakantan R. Krishnaswami and Jeremy Yallop (PLDI 2019), [*A Typed, Algebraic Approach to Parsing*](https://www.cl.cam.ac.uk/~jdy22/papers/a-typed-algebraic-approach-to-parsing.pdf) (`asp`)
+- Jeremy Yallop, Ningning Xie, and Neel Krishnaswami (PLDI 2023), [*flap: A Deterministic Parser with Fused Lexing*](https://xnning.github.io/papers/pldi23flap.pdf) (`flap`)
+
+---
 
 ## Highlights
 
-- **Static unambiguity & linear-time guarantees**: Grammars are typechecked in the `asp`/`flap` type system (guardedness, `First`/`FLast` apartness and separability) at compile time—invalid, ambiguous, or left-recursive grammars fail to compile with structured diagnostics.
-- **Brzozowski-derivative lexing & lexer–parser fusion**: Regular expressions over 256-bit `ByteSet`s (with UTF-8 scalar/range compilation and ACI normalization) are canonicalized into pairwise-disjoint longest-match rules and fused with the Deterministic Greibach Normal Form (DGNF) grammar. Intermediate tokens are **completely erased** (verified via `inspection-testing` GHC Core proofs).
-- **Zero-allocation Template Haskell staging**: Uses typed `Code Q` with Stage-0 return representation specialization (`RetKind`: 2-register `(# Int#, Int# #)` for `()`/value-discarded NTs and 3-register `(# Int#, Int#, Int# #)` for `Int`/`Bool`—zero heap boxing across recursive calls), a generic compile-time `ByteSetPred` synthesizer (power-of-two `OR`-range folding, 64-bit register bitmasks, static 256-byte `.rodata` LUTs), portable runtime-dispatched AVX2/SSE2 hybrid `scanUntil{1..4}` and exact 16-byte `vpshufb` ASCII nibble-LUT scanners, inline accumulator-free skip loops, unaligned multi-byte literal prefix matching (`2..8` bytes), 3-digit unrolled `scanUInt`, dead-payload elimination, and $O(1)$-stack tail loops (`manyFoldL`, `sepByFoldL`, `chainl1`).
-- **Low-boilerplate plain `Enum` tokens**: When tokens carry no typed payload, define a plain `Enum` ADT (`deriving (Eq, Ord, Enum, Bounded, Show)`) and use `EnumLexer`, `EnumGrammar`, `emitEnum`, and `enumTok`—no GADT or `$(deriveToken ...)` required (`UnitTok` is erased completely at compile time).
-- **Generic zero-copy input backends**: Stage-1 `HasInputBackend` compiles specialized zero-copy parsers for strict `ByteString` (`Addr#`), `Text` (`text >= 2.0` UTF-8 `ByteArray#`), `ShortByteString` (`ByteArray#`), and `String`.
-- **Cold-path structured error diagnostics**: `ParseError` computes UTF-8-aware line/column positions, expected token/label sets (`<?>`), and `megaparsec`-style caret snippets strictly on the cold error path with zero hot-path overhead.
+- **Static unambiguity & guaranteed $O(n)$ linear time**: Grammars are checked by a context-free type system before code generation. Ambiguity, left recursion, nullable loops, and lookahead conflicts are rejected as compile-time type errors—eliminating silent grammar bugs and pathological backtracking.
+- **Zero-overhead lexer–parser fusion**: Lexing and parsing stay cleanly separated in your source code, yet are fused into a single deterministic automaton at compile time. Intermediate tokens and token streams are erased completely (verified by GHC Core `inspection-testing` proofs).
+- **C/Rust-class performance from declarative combinators**: Compiled parsers run in tight, unboxed register loops with SIMD/SWAR bulk scanning, achieving 1.4×–4.4× speedups over `flatparse` and rivaling hand-tuned C/C++ and Rust parsers while allocating only ~32–104 bytes on streaming workloads.
+- **Zero-copy generic inputs**: Write a lexer and grammar once and compile specialized zero-copy parsers for strict `ByteString`, `Text` (UTF-8), `ShortByteString`, or `String`.
+- **Rich error diagnostics with zero hot-path overhead**: `ParseError` computes UTF-8-aware line/column locations, expected-token sets (`<?>`), and caret-annotated source snippets strictly on the cold failure path.
+
+---
 
 ## Quick Start
 
-### 1. Define Token Tags, Lexer, and Grammar (Stage 1 Module)
+### 1. Define a Lexer and Grammar (Stage 1 Module)
 
-Because Template Haskell splices run in a separate module from the definitions they reference, put your token type, lexer, and grammar in one module (e.g. `MyGrammar.hs`):
+Because Template Haskell splices run in a separate module from the definitions they compile, place your token type, lexer, and grammar in one module (e.g. `ArithGrammar.hs`):
 
 ```haskell
 {-# LANGUAGE TemplateHaskell #-}
 
-module MyGrammar where
+module ArithGrammar where
 
 import Data.ByteString (ByteString)
 import Hasp
 import qualified Hasp.Lexer as L
 import qualified Hasp.Regex as R
 
--- GADT token tags (erased completely during fused compilation)
+-- Token tags (completely erased by lexer–parser fusion)
 data ArithTok a where
   TInt   :: ArithTok Int
   TPlus  :: ArithTok ()
@@ -43,7 +48,7 @@ data ArithTok a where
 
 $(deriveToken ''ArithTok)
 
-arithLexer :: StagedLexer ByteString ArithTok
+arithLexer :: L.StagedLexer ByteString ArithTok
 arithLexer =
   L.lexer
     [ R.plus R.space L.==> L.skip
@@ -61,35 +66,14 @@ arithGrammar = fix $ \expr ->
         tok TInt
           <|> between (tok TLP) (tok TRP) expr
           <?> "integer or '('"
-      term = chainl1 atom (tok TMul $>> [||(*)||])
+      term  = chainl1 atom (tok TMul $>> [||(*)||])
       addOp = (tok TPlus $>> [||(+)||]) <|> (tok TMinus $>> [||(-)||])
    in chainl1 term addOp
 ```
 
-Both applicative (`<$$>` / `<@@>`) and monoidal (`>>>` / `==>`) semantic-action styles are supported, along with mutual recursion (`fix2`, `fix3`), internal sharing (`share`), and $O(1)$-stack folds (`manyFoldL`, `sepByFoldL`, `countMany`, `skipMany`, `chainl1`).
+> **Tip**: If none of your tokens carry typed payloads (all unit tokens), you can skip the GADT and `$(deriveToken ...)` and use a plain `Enum` ADT with `EnumLexer`, `EnumGrammar`, `L.emitEnum`, and `enumTok`.
 
-For grammars whose tokens carry unit payloads (no typed token values), you can skip GADTs and `$(deriveToken ...)` entirely with a plain Haskell `Enum` ADT:
-
-```haskell
-data BracketTok = BOpen | BClose | BComma | BItem
-  deriving (Eq, Ord, Enum, Bounded, Show)
-
-bracketLexer :: EnumLexer ByteString BracketTok
-bracketLexer = L.lexer
-  [ R.plus R.space     L.==> L.skip
-  , R.char '['         L.==> L.emitEnum BOpen
-  , R.char ']'         L.==> L.emitEnum BClose
-  , R.char ','         L.==> L.emitEnum BComma
-  , R.plus R.alphaNum  L.==> L.emitEnum BItem
-  ]
-
-bracketGrammar :: EnumGrammar BracketTok Int
-bracketGrammar =
-  between (enumTok BOpen) (enumTok BClose)
-    (sepByFoldL [||(+)||] [||0||] (enumTok BItem $>> [||1||]) (enumTok BComma))
-```
-
-### 2. Splice & Run the Compiled Parser (Stage 2 Module)
+### 2. Compile & Run the Parser (Stage 2 Module)
 
 ```haskell
 {-# LANGUAGE BangPatterns #-}
@@ -102,35 +86,22 @@ module Main where
 import Data.ByteString (ByteString)
 import qualified Data.ByteString.Char8 as BS8
 import Hasp
-import MyGrammar
+import ArithGrammar
 
 parseArith :: ByteString -> Either ParseError Int
 parseArith = $$(compileParser arithLexer arithGrammar)
 
 main :: IO ()
 main = do
-  let input = BS8.pack "1 + 2 * (3 + 4)"
-  case parseArith input of
-    Right n  -> print n -- 15
-    Left err -> putStrLn (prettyParseError input err)
+  let okInput  = BS8.pack "1 + 2 * (3 + 4)"
+      badInput = BS8.pack "1 + 2 * ()"
+  print (parseArith okInput) -- Right 15
+  case parseArith badInput of
+    Right n  -> print n
+    Left err -> putStrLn (prettyParseError badInput err)
 ```
 
-To compile for zero-copy `Text`, `ShortByteString`, or `String`, simply change the lexer's input type parameter (`StagedLexer Text ArithTok`) and the function signature (`Text -> Either ParseError Int`)—`compileParser` resolves `HasInputBackend` at compile time.
-
-### Compile-Time Error Rejection
-
-An ambiguous or left-recursive grammar fails to compile at splice time:
-
-```haskell
-badLeftRec :: StagedGrammar ArithTok Int
-badLeftRec = fix $ \p -> ([||(+)||] <$$> p <@@> (tok TPlus *>> tok TInt)) <|> tok TInt
--- Compile-time error:
---   Type error: unguarded recursive variable (left recursion)
-```
-
-### Runtime Error Diagnostics
-
-On malformed input, `prettyParseError` renders `megaparsec`-style diagnostics (with horizontal windowing for long single-line inputs):
+Running on `badInput` prints:
 
 ```text
 <input>:1:10:
@@ -141,37 +112,44 @@ unexpected ')'
 expecting integer or '('
 ```
 
-## Compilation Pipeline
+Switching to zero-copy `Text` or `ShortByteString` only requires changing the input type parameter on the lexer (`L.StagedLexer Text ArithTok`) and the spliced function signature (`Text -> Either ParseError Int`).
 
-```text
-HOAS Grammar (StagedGrammar)        Surface Lexer (StagedLexer)
-          │                                     │
-          ▼                                     ▼
-  De Bruijn AST (Hasp.Grammar)       Canonicalizer (Hasp.Lexer)
-          │                         [rejects nullable; disjoint rules]
-          ▼                                     │
-  Static Typechecker (Hasp.Typecheck)           │
-  [guardedness, apartness, separability]        │
-          │                                     │
-          ▼                                     │
-  DGNF Normalization (Hasp.DGNF)                │
-  [flap §3 + Definition 2 validator]            │
-          │                                     │
-          └──────────────┬──────────────────────┘
-                         ▼
-         Lexer–Parser Fusion (Hasp.Fusion)
-         [token-free DFA productions + prefix-conflict soundness]
-                         │
-                         ▼
-      Typed Template Haskell Codegen (Hasp.Codegen.Fused)
-      [RetKind unboxed returns, ByteSetPred, SWAR+AVX2 scanUntil & vpshufb LUT, inline skips, fast-lit, scanUInt]
+### How `hasp` Compares to Traditional Parser Combinators (`megaparsec`)
+
+Below is the same arithmetic parser written in `megaparsec` alongside `hasp`:
+
+```haskell
+-- megaparsec (runtime monadic combinators)        | -- hasp (compile-time typed algebraic combinators)
+atom :: Parser Int                                 | atom =
+atom =                                             |   tok TInt
+  lexeme L.decimal                                 |     <|> between (tok TLP) (tok TRP) expr
+    <|> between (symbol "(") (symbol ")") expr     |     <?> "integer or '('"
+    <?> "integer or '('"                           |
+                                                   | term  = chainl1 atom (tok TMul $>> [||(*)||])
+term :: Parser Int                                 | addOp = (tok TPlus $>> [||(+)||])
+term = chainl1 atom (symbol "*" $> (*))            |     <|> (tok TMinus $>> [||(-)||])
+                                                   | expr  = chainl1 term addOp
+expr :: Parser Int                                 |
+expr = chainl1 term                                | -- Spliced once at compile time:
+  ((symbol "+" $> (+)) <|> (symbol "-" $> (-)))    | parseArith = $$(compileParser arithLexer arithGrammar)
 ```
+
+| Aspect | `megaparsec` / `attoparsec` / `parsec` | `hasp` |
+|---|---|---|
+| **Combinators** | `<\|>`, `<$>`, `<*>`, `between`, `chainl1`, `<?>` | Same core combinators (`<\|>`, `<$$>`, `<@@>`, `between`, `chainl1`, `<?>`, plus `manyFoldL` / `sepByFoldL`) |
+| **Recursion** | Ordinary Haskell recursion (`expr` calls `expr`) | Explicit `fix` / `fix2` / `fix3` so the compiler can inspect and typecheck cycles statically |
+| **Semantic actions** | Ordinary Haskell functions (`(*)`, `(+)`) | Typed Template Haskell quotes (`[||(*)||]`, `[||(+)||]`) so actions inline directly into generated loops |
+| **Whitespace & lexing** | Manual `lexeme` / `symbol` wrappers threaded through the grammar | Separate declarative regex lexer, fused directly into parser states with zero token allocation |
+| **Ambiguity & left recursion** | Silent shadowing, infinite loop, or exponential backtracking via `try` | **Compile-time type error** (e.g., `Type error: unguarded recursive variable (left recursion)`) |
+| **Execution model** | Interpreted combinator closures with backtracking | Single-pass fused deterministic state machine guaranteed to run in $O(n)$ time |
+
+---
 
 ## Benchmarks
 
-Measured on a dedicated AWS EC2 `c7i.xlarge` instance (Intel Xeon Platinum 8488C Sapphire Rapids, pinned to isolated core via `taskset -c 2`, GHC 9.12.4, `-O2`, Criterion `--regress allocated:iters`) across **10 real-world grammars** (the 7 `flap` §6 benchmarks plus pipelined HTTP/1.1, TOML config, and Prometheus exposition format). All Haskell parsers are cross-checked for 100% identical outputs via `cabal bench --benchmark-options=--verify`.
+Benchmarks span **10 real-world grammars** (the 7 `flap` PLDI '23 suites—`dyck`, `sexp`, `json`, `ppm`, `csv`, `arith`, `pgn`—plus pipelined HTTP/1.1, TOML config, and Prometheus exposition format).
 
-### Throughput & Latency vs. Haskell Parsing Libraries
+### Throughput & Latency vs. Haskell Libraries
 
 | Benchmark | Input | `hasp-fused` | `hasp-unfused` | `flatparse` | `attoparsec` | `megaparsec` | `parsec` | `alex+happy` |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -186,68 +164,100 @@ Measured on a dedicated AWS EC2 `c7i.xlarge` instance (Intel Xeon Platinum 8488C
 | **dyck** | 30 KB | **131.0 μs** (231 MB/s) | 1,529 μs (11.7×) | 179 μs (1.4×) | 649 μs | 350 μs | 2,268 μs | — |
 | **arith** | 262 KB | **1,680 μs** (156 MB/s) | 10,787 μs (6.4×) | 2,645 μs (1.6×) | 10,493 μs | 9,702 μs | — | — |
 
-`hasp-fused` outperforms `flatparse` on **all 10 of 10 benchmarks** (1.37× to 4.37× faster) and beats `hasp-unfused` by **2.5× to 17.6×**, with **32–104 bytes** total heap allocation on 8 of 10 grammars (`dyck`, `sexp`, `json`, `prom`, `pgn`, `ppm`, `toml`).
+- **1.36×–4.37× faster than `flatparse`** on all 10 benchmarks, **2.5×–17.6× faster than `hasp-unfused`**, **5×–11× faster than `attoparsec`**, and **24×–44× faster than `alex+happy`**.
+- Total heap allocation is **32–104 bytes** across 7 of 10 grammars (`dyck`, `sexp`, `json`, `prom`, `pgn`, `ppm`, `toml`) and **480 bytes** on `http`.
 
-### Cross-Language Comparison (Same `c7i.xlarge` Host & Corpora)
+### Cross-Language Comparison (C/C++, Rust, MetaOCaml)
 
 | Benchmark | `hasp-fused` (Haskell) | `ocaml-flap` (MetaOCaml) | Rust SoTA | C / C++ SoTA |
 |---|---:|---:|---:|---:|
-| **http** (439 KB) | **3,306 MB/s** (132.9 μs, 480 B alloc) | — | `httparse` SIMD: 2,763 MB/s (159 μs) | `c-memchr`: 3,604 MB/s (122 μs) |
-| **json** (78 KB) | **1,581 MB/s** (49.3 μs, 32 B alloc) | 786 MB/s (99.3 μs) | `serde_json`: 942 MB/s (82.8 μs) | `simdjson`: 1,582 MB/s (49.3 μs); `yyjson`: 682 MB/s |
+| **http** (439 KB) | **3,306 MB/s** (132.9 μs) | — | `httparse` SIMD: 2,763 MB/s (159 μs) | `c-memchr`: 3,604 MB/s (122 μs) |
+| **json** (78 KB) | **1,581 MB/s** (49.3 μs) | 786 MB/s (99.3 μs) | `serde_json`: 942 MB/s (82.8 μs) | `simdjson`: 1,582 MB/s (49.3 μs); `yyjson`: 682 MB/s |
 | **csv** (624 KB) | **1,446 MB/s** (431.5 μs) | 493 MB/s (1,267 μs) | `rust-csv`: 871 MB/s; `paguroidea`: 491 MB/s | `c-memchr`: 1,521 MB/s (410 μs) |
-| **pgn** (256 KB) | **695 MB/s** (368.2 μs, 57 B alloc) | 190 MB/s (1,351 μs) | — | — |
-| **ppm** (269 KB) | **629 MB/s** (427.3 μs, 90 B alloc) | 81 MB/s (3,335 μs) | `winnow`: 539 MB/s (499 μs) | `c-scalar`: 803 MB/s (335 μs) |
-| **sexp** (262 KB) | **477 MB/s** (550.0 μs, 32 B alloc) | 135 MB/s (1,944 μs) | `winnow`: 338 MB/s (775 μs) | `c-scalar`: 266 MB/s (984 μs) |
-| **dyck** (30 KB) | **231 MB/s** (131.0 μs, 32 B alloc) | — | `winnow`: 232 MB/s (131 μs) | `c-scalar`: 449 MB/s (67.4 μs) |
+| **pgn** (256 KB) | **695 MB/s** (368.2 μs) | 190 MB/s (1,351 μs) | — | — |
+| **ppm** (269 KB) | **629 MB/s** (427.3 μs) | 81 MB/s (3,335 μs) | `winnow`: 539 MB/s (499 μs) | `c-scalar`: 803 MB/s (335 μs) |
+| **sexp** (262 KB) | **477 MB/s** (550.0 μs) | 135 MB/s (1,944 μs) | `winnow`: 338 MB/s (775 μs) | `c-scalar`: 266 MB/s (984 μs) |
+| **dyck** (30 KB) | **231 MB/s** (131.0 μs) | — | `winnow`: 232 MB/s (131 μs) | `c-scalar`: 449 MB/s (67.4 μs) |
 | **arith** (262 KB) | **156 MB/s** (1,680 μs) | 66 MB/s (3,950 μs) | — | — |
 
-### Linear $O(n)$ Scaling (`hasp-fused`, `c7i.xlarge`)
+*Note*: `hasp-fused` fuses validation and streaming folds directly (matching the `flap` §6 methodology), whereas `simdjson`, `yyjson`, and `paguroidea` materialize an indexed tape/DOM/AST. All other baselines (`serde_json`, `rust-csv`, `httparse`, `winnow`, and the C harnesses) run streaming equivalents.
 
-| Grammar | 1× | 2× | 4× | 8× |
-|---|---:|---:|---:|---:|
-| **sexp** (256 KB → 2 MB) | 1.02 ms | 2.06 ms (2.02×) | 4.16 ms (4.07×) | 8.32 ms (8.14×) |
-| **pgn** (125 KB → 1 MB) | 257 μs | 525 μs (2.04×) | 1.05 ms (4.10×) | 2.10 ms (8.17×) |
-| **json** (20 → 160 msgs) | 12.7 μs | 26.2 μs (2.05×) | 52.2 μs (4.10×) | 105.3 μs (8.26×) |
+---
 
-### Compile-Time IR & Fused DFA State Counts
+## Architecture
 
-| Grammar | DGNF NTs | Loops | Fused Prods | Generated DFA States |
-|---|---:|---:|---:|---:|
-| `dyck` | 4 | 0 | 7 | 4 |
-| `sexp` | 3 | 1 | 13 | 7 |
-| `ppm` | 5 | 1 | 14 | 7 |
-| `csv` | 4 | 2 | 13 | 18 |
-| `pgn` | 8 | 2 | 32 | 27 |
-| `prom` | 9 | 2 | 28 | 31 |
-| `toml` | 10 | 3 | 43 | 81 |
-| `http` | 6 | 2 | 12 | 86 |
-| `json` | 9 | 3 | 60 | 109 |
-| `arith` | 16 | 3 | 76 | 190 |
+### Compilation Pipeline
+
+```text
+HOAS Grammar (Hasp.Hoas)              Surface Lexer (Hasp.Lexer)
+          │                                       │
+          ▼                                       ▼
+  De Bruijn AST (Hasp.Grammar)         Canonicalizer (Hasp.Lexer)
+          │                            [rejects nullable; disjoint rules]
+          ▼                                       │
+  Static Typechecker (Hasp.Typecheck)             │
+  [guardedness, apartness, separability]          │
+          │                                       │
+          ▼                                       │
+  DGNF Normalization (Hasp.DGNF)                  │
+  [flap §3 + Definition 2 validator]              │
+          │                                       │
+          └──────────────┬────────────────────────┘
+                         ▼
+         Lexer–Parser Fusion (Hasp.Fusion)
+         [token-free DFA productions + prefix-conflict soundness]
+                         │
+                         ▼
+      Typed Template Haskell Codegen (Hasp.Codegen.Fused)
+      [unboxed RetKind returns, ByteSetPred, SWAR/AVX2 scanners, fast-lit, scanUInt]
+```
+
+1. **HOAS to De Bruijn AST (`Hasp.Hoas`, `Hasp.Grammar`)**: User-facing HOAS combinators (with explicit `fix`, `share`, and `FoldL` loops) convert into an intrinsically typed de Bruijn grammar AST parameterized over `StagedAct` (symbolic `Code Q` semantic actions) or `(->)` (unstaged interpretation).
+2. **Static Grammar Typechecking (`Hasp.Typecheck`, `Hasp.Types`)**: Computes the algebraic grammar type `(Null, First, FLast)` for every sub-expression via fixed-point iteration, enforcing guardedness of recursive variables, `First`-apartness on `<|>`, and `FLast`/`First` separability on sequencing and loops.
+3. **DGNF Normalization (`Hasp.DGNF`)**: Converts checked grammars into Deterministic Greibach Normal Form (`flap` §3), where every nonterminal starts with a deterministic terminal dispatch and every `FoldL` compiles to a first-class tail-recursive loop node.
+4. **Brzozowski-Derivative Lexer Canonicalization (`Hasp.Regex`, `Hasp.Lexer`)**: Compiles UTF-8 character/range regular expressions over 256-bit `ByteSet`s, rejects nullable rules, and transforms prioritized rules into pairwise-disjoint longest-match regular expressions using Owens et al. character-class partitioning and ACI normalization.
+5. **Lexer–Parser Fusion (`Hasp.Fusion`)**: Inlines the canonicalized lexer regexes directly into each DGNF nonterminal and loop (`flap` §4), erasing token types while preserving longest-match semantics via explicit prefix-conflict rejection states when needed.
+6. **Staged Code Generation (`Hasp.Codegen.Fused`, `Hasp.Backend`, `Hasp.Runtime`)**: Memoizes reachable Brzozowski-derivative DFA states per nonterminal/loop and emits mutually recursive unboxed Haskell functions over the chosen zero-copy `InputBackend`.
+
+### Optimizations Extending `asp` / `flap`
+
+Beyond the baseline `flap` compiler, `hasp` introduces several compile-time and codegen optimizations empirically validated via ablation:
+
+- **Stage-0 Return-Representation Unboxing (`RetKind`)**: Tracks known scalar return types (`()`, `Int`, `Bool`) through `StagedAct` and computes value-discarded nonterminals by fixed-point reachability. Rather than returning boxed values inside a generic tuple, Stage 0 emits specialized 2-register `(# Int#, Int# #)` and 3-register `(# Int#, Int#, Int# #)` unboxed tuples with a `0#` success sentinel—eliminating heap boxing and STG heap checks across recursive calls (e.g. `dyck` drops from 242 KB to 32 B; `sexp` from 100 KB to 32 B).
+- **Generic Compile-Time `ByteSetPred` Synthesizer**: Compiles arbitrary 256-bit character-class transitions into the cheapest exact predicate: equality, contiguous range, generalized power-of-two `OR`-mask range folding (`(b | mask) ∈ [lo', hi']`, subsuming `[A-Za-z]`, `[A-Fa-f]`, `[eE]`, etc.), single-register 64-bit bitmasks for sets spanning `< 64` bytes (zero memory loads), or static 256-byte `.rodata` lookup tables.
+- **Hybrid SWAR + Runtime-Dispatched AVX2/SSE2 Bulk Scanning**:
+  - *Stop-byte self-loops* (e.g. strings, header values, CSV fields, line comments with 1–4 stop bytes): runs an inline 8-byte 64-bit SWAR check first (zero FFI overhead on short tokens ≤ 8 B), seamlessly handing longer runs to a 32-byte/iter AVX2 `vpcmpeqb` kernel (`cbits/hasp_simd.c`, with SSE2 and portable fallbacks via runtime CPU detection).
+  - *Positive ASCII self-loops* (e.g. HTTP header names, Prometheus metric names, TOML keys, PGN moves, S-expression atoms): compiles any multi-range ASCII `ByteSet` into an exact 16-byte low-nibble bitmask table scanned 32 bytes at a time via AVX2 `vpshufb`.
+- **Accumulator-Free Inline Skip Loops**: Single-class skip transitions (`RStar (RSet bs)`) inline as accumulator-free local `joinrec` loops (or SWAR/AVX2 scans for `#...\n` comments), eliminating non-tail skip call frames while preserving GHC Worker/Wrapper unboxing of loop accumulators (`PpmAcc`, `PgnTally`, `Int`).
+- **Multi-Byte Unaligned Literal Prefix Matching & Unrolled `scanUInt`**: Consecutive single-byte literal states (2–8 bytes, e.g. `HTTP/1.`, `true`, `false`, `\r\n`) collapse into single unaligned `Word16#`/`Word32#` (or overlapping 4-byte) comparisons, reducing DFA state counts by 22–28%; `emitInt` tokens bypass slicing with a 3-digit unrolled base-10 integer scanner.
+- **First-Class $O(1)$-Stack `FoldL` Loops & Dead-Payload Elimination**: `manyFoldL`, `sepByFoldL`, and `chainl1` lower directly into tail-recursive unboxed accumulator loops, and symbolic `StagedAct` analysis statically elides token slicing whenever downstream actions ignore a token's payload.
+
+---
 
 ## Development
 
-The project uses Nix flakes (`flake.nix`) with `nix-direnv` (`.envrc`) and modern Cabal (`cabal-version: 3.4`, `GHC2021`).
+The repository uses Nix flakes (`flake.nix`) with `nix-direnv` (`.envrc`) and Cabal 3.4 (`GHC2021`).
 
 ```bash
-# Enter dev shell (or let direnv load automatically)
+# Enter the dev shell (or let direnv load automatically)
 nix develop
 
-# Build everything (library, executable, tests, benchmarks)
+# Build library, executable, test suite, and benchmarks
 cabal build all
 
-# Run interactive playground showcase / CLI / GHCi REPL
+# Run the interactive showcase / CLI / GHCi playground
 cabal run hasp
 cabal run hasp -- arith "1 + 2 * (3 + 4)"
 cabal run hasp -- arith                  # interactive prompt
 cabal repl exe:hasp                      # GHCi with parseTest, inspectGrammar, showGenerated
 
-# Run all unit, QuickCheck property, compile-time TH failure, and GHC Core inspection tests
+# Run all unit, QuickCheck, compile-time rejection, and GHC Core inspection tests
 cabal test
 
 # Cross-check all 10 benchmark grammars against all baseline libraries
 cabal bench --benchmark-options=--verify
 
-# Print compile-time IR and DFA state counts
+# Print compile-time DGNF & fused DFA state metrics
 cabal bench --benchmark-options=--stats
 
 # Run Criterion benchmarks
