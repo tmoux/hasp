@@ -3,8 +3,16 @@
 
 module Main where
 
+import Baselines.AlexHappy.ArithParser (arithAlexHappy)
+import Baselines.AlexHappy.CsvParser (csvAlexHappy)
+import Baselines.AlexHappy.DyckParser (dyckAlexHappy)
+import Baselines.AlexHappy.HttpParser (httpAlexHappy)
 import Baselines.AlexHappy.JsonParser (jsonAlexHappy)
+import Baselines.AlexHappy.PgnParser (pgnAlexHappy)
+import Baselines.AlexHappy.PpmParser (ppmAlexHappy)
+import Baselines.AlexHappy.PromParser (promAlexHappy)
 import Baselines.AlexHappy.SexpParser (sexpAlexHappy)
+import Baselines.AlexHappy.TomlParser (tomlAlexHappy)
 import Baselines.Attoparsec (
   arithAttoparsec,
   csvAttoparsec,
@@ -42,11 +50,16 @@ import Baselines.Megaparsec (
   tomlMegaparsec,
  )
 import Baselines.Parsec (
+  arithParsec,
   csvParsec,
   dyckParsec,
+  httpParsec,
   jsonParsec,
+  pgnParsec,
   ppmParsec,
+  promParsec,
   sexpParsec,
+  tomlParsec,
  )
 import Bench.CsvGen (genCsv)
 import Bench.RealWorldGen (genHttp, genProm, genToml)
@@ -148,6 +161,7 @@ runCriterion = do
             , benchParser "attoparsec" (mustStr dyckAttoparsec) dyck30k
             , benchParser "megaparsec" (mustStr dyckMegaparsec) dyck30k
             , benchParser "parsec" (mustStr dyckParsec) dyck30k
+            , benchParser "alex+happy" (mustStr dyckAlexHappy) dyck30k
             ]
         , bgroup
             ("sexp-" <> show (BS.length sexp256k) <> "B")
@@ -177,6 +191,7 @@ runCriterion = do
             , benchParser "attoparsec" (mustStr ppmAttoparsec) ppm160
             , benchParser "megaparsec" (mustStr ppmMegaparsec) ppm160
             , benchParser "parsec" (mustStr ppmParsec) ppm160
+            , benchParser "alex+happy" (mustStr ppmAlexHappy) ppm160
             ]
         , bgroup
             ("csv-" <> show (BS.length csv4k) <> "B")
@@ -186,6 +201,7 @@ runCriterion = do
             , benchParser "attoparsec" (mustStr csvAttoparsec) csv4k
             , benchParser "megaparsec" (mustStr csvMegaparsec) csv4k
             , benchParser "parsec" (mustStr csvParsec) csv4k
+            , benchParser "alex+happy" (mustStr csvAlexHappy) csv4k
             ]
         , bgroup
             ("arith-" <> show (BS.length arith256k) <> "B")
@@ -194,6 +210,8 @@ runCriterion = do
             , benchParser "flatparse" (mustStr arithFlatparse) arith256k
             , benchParser "attoparsec" (mustStr arithAttoparsec) arith256k
             , benchParser "megaparsec" (mustStr arithMegaparsec) arith256k
+            , benchParser "parsec" (mustStr arithParsec) arith256k
+            , benchParser "alex+happy" (mustStr arithAlexHappy) arith256k
             ]
         , bgroup
             ("pgn-" <> show (BS.length pgn250k) <> "B")
@@ -202,6 +220,8 @@ runCriterion = do
             , benchParser "flatparse" (mustStr pgnFlatparse) pgn250k
             , benchParser "attoparsec" (mustStr pgnAttoparsec) pgn250k
             , benchParser "megaparsec" (mustStr pgnMegaparsec) pgn250k
+            , benchParser "parsec" (mustStr pgnParsec) pgn250k
+            , benchParser "alex+happy" (mustStr pgnAlexHappy) pgn250k
             ]
         , bgroup
             ("http-" <> show (BS.length http1k) <> "B")
@@ -210,6 +230,8 @@ runCriterion = do
             , benchParser "flatparse" (mustStr httpFlatparse) http1k
             , benchParser "attoparsec" (mustStr httpAttoparsec) http1k
             , benchParser "megaparsec" (mustStr httpMegaparsec) http1k
+            , benchParser "parsec" (mustStr httpParsec) http1k
+            , benchParser "alex+happy" (mustStr httpAlexHappy) http1k
             ]
         , bgroup
             ("toml-" <> show (BS.length toml1k) <> "B")
@@ -218,6 +240,8 @@ runCriterion = do
             , benchParser "flatparse" (mustStr tomlFlatparse) toml1k
             , benchParser "attoparsec" (mustStr tomlAttoparsec) toml1k
             , benchParser "megaparsec" (mustStr tomlMegaparsec) toml1k
+            , benchParser "parsec" (mustStr tomlParsec) toml1k
+            , benchParser "alex+happy" (mustStr tomlAlexHappy) toml1k
             ]
         , bgroup
             ("prom-" <> show (BS.length prom500) <> "B")
@@ -226,6 +250,8 @@ runCriterion = do
             , benchParser "flatparse" (mustStr promFlatparse) prom500
             , benchParser "attoparsec" (mustStr promAttoparsec) prom500
             , benchParser "megaparsec" (mustStr promMegaparsec) prom500
+            , benchParser "parsec" (mustStr promParsec) prom500
+            , benchParser "alex+happy" (mustStr promAlexHappy) prom500
             ]
         ]
     , bgroup

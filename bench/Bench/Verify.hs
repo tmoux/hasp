@@ -5,8 +5,16 @@ module Bench.Verify (
   printCompileStats,
 ) where
 
+import Baselines.AlexHappy.ArithParser (arithAlexHappy)
+import Baselines.AlexHappy.CsvParser (csvAlexHappy)
+import Baselines.AlexHappy.DyckParser (dyckAlexHappy)
+import Baselines.AlexHappy.HttpParser (httpAlexHappy)
 import Baselines.AlexHappy.JsonParser (jsonAlexHappy)
+import Baselines.AlexHappy.PgnParser (pgnAlexHappy)
+import Baselines.AlexHappy.PpmParser (ppmAlexHappy)
+import Baselines.AlexHappy.PromParser (promAlexHappy)
 import Baselines.AlexHappy.SexpParser (sexpAlexHappy)
+import Baselines.AlexHappy.TomlParser (tomlAlexHappy)
 import Baselines.Attoparsec (
   arithAttoparsec,
   csvAttoparsec,
@@ -44,11 +52,16 @@ import Baselines.Megaparsec (
   tomlMegaparsec,
  )
 import Baselines.Parsec (
+  arithParsec,
   csvParsec,
   dyckParsec,
+  httpParsec,
   jsonParsec,
+  pgnParsec,
   ppmParsec,
+  promParsec,
   sexpParsec,
+  tomlParsec,
  )
 import Bench.CsvGen (genCsv)
 import Bench.RealWorldGen (genHttp, genProm, genToml)
@@ -141,6 +154,7 @@ verifyAll = do
           , ("attoparsec", dyckAttoparsec)
           , ("megaparsec", dyckMegaparsec)
           , ("parsec", dyckParsec)
+          , ("alex+happy", dyckAlexHappy)
           ]
       , checkSuite
           "sexp (sexp.262144)"
@@ -173,6 +187,7 @@ verifyAll = do
           , ("attoparsec", ppmAttoparsec)
           , ("megaparsec", ppmMegaparsec)
           , ("parsec", ppmParsec)
+          , ("alex+happy", ppmAlexHappy)
           ]
       , checkSuite
           "csv (1000x10 RFC4180)"
@@ -183,6 +198,7 @@ verifyAll = do
           , ("attoparsec", csvAttoparsec)
           , ("megaparsec", csvMegaparsec)
           , ("parsec", csvParsec)
+          , ("alex+happy", csvAlexHappy)
           ]
       , checkSuite
           "arith (intexp.262144)"
@@ -192,6 +208,8 @@ verifyAll = do
           , ("flatparse", arithFlatparse)
           , ("attoparsec", arithAttoparsec)
           , ("megaparsec", arithMegaparsec)
+          , ("parsec", arithParsec)
+          , ("alex+happy", arithAlexHappy)
           ]
       , checkSuite
           "pgn (1610-1899_125k.pgn)"
@@ -201,6 +219,8 @@ verifyAll = do
           , ("flatparse", pgnFlatparse)
           , ("attoparsec", pgnAttoparsec)
           , ("megaparsec", pgnMegaparsec)
+          , ("parsec", pgnParsec)
+          , ("alex+happy", pgnAlexHappy)
           ]
       , checkSuite
           "http (200 pipelined HTTP/1.1 requests)"
@@ -210,6 +230,8 @@ verifyAll = do
           , ("flatparse", httpFlatparse)
           , ("attoparsec", httpAttoparsec)
           , ("megaparsec", httpMegaparsec)
+          , ("parsec", httpParsec)
+          , ("alex+happy", httpAlexHappy)
           ]
       , checkSuite
           "toml (200 sections config)"
@@ -219,6 +241,8 @@ verifyAll = do
           , ("flatparse", tomlFlatparse)
           , ("attoparsec", tomlAttoparsec)
           , ("megaparsec", tomlMegaparsec)
+          , ("parsec", tomlParsec)
+          , ("alex+happy", tomlAlexHappy)
           ]
       , checkSuite
           "prom (100 metric families)"
@@ -228,6 +252,8 @@ verifyAll = do
           , ("flatparse", promFlatparse)
           , ("attoparsec", promAttoparsec)
           , ("megaparsec", promMegaparsec)
+          , ("parsec", promParsec)
+          , ("alex+happy", promAlexHappy)
           ]
       ]
 

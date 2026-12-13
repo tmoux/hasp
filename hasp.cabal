@@ -145,10 +145,26 @@ benchmark bench
   hs-source-dirs: bench
   main-is:        Main.hs
   other-modules:
+    Baselines.AlexHappy.ArithLexer
+    Baselines.AlexHappy.ArithParser
+    Baselines.AlexHappy.CsvLexer
+    Baselines.AlexHappy.CsvParser
+    Baselines.AlexHappy.DyckLexer
+    Baselines.AlexHappy.DyckParser
+    Baselines.AlexHappy.HttpLexer
+    Baselines.AlexHappy.HttpParser
     Baselines.AlexHappy.JsonLexer
     Baselines.AlexHappy.JsonParser
+    Baselines.AlexHappy.PgnLexer
+    Baselines.AlexHappy.PgnParser
+    Baselines.AlexHappy.PpmLexer
+    Baselines.AlexHappy.PpmParser
+    Baselines.AlexHappy.PromLexer
+    Baselines.AlexHappy.PromParser
     Baselines.AlexHappy.SexpLexer
     Baselines.AlexHappy.SexpParser
+    Baselines.AlexHappy.TomlLexer
+    Baselines.AlexHappy.TomlParser
     Baselines.Attoparsec
     Baselines.Flatparse
     Baselines.Megaparsec
