@@ -57,7 +57,10 @@ library
     Hasp.Examples.Sexp
     Hasp.Grammar
     Hasp.Hoas
+    Hasp.Lexer
     Hasp.Parser
+    Hasp.Regex
+    Hasp.Regex.ByteSet
     Hasp.Stream
     Hasp.TH
     Hasp.Token
@@ -93,6 +96,7 @@ test-suite test
     ErrorTests
     ParsingTests
     PropertyTests
+    RegexLexerTests
     Sexp
     THHelpers
     TypingTests
