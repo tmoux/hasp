@@ -1,0 +1,334 @@
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE TemplateHaskell #-}
+
+module Grammars where
+
+import Control.DeepSeq (NFData (..))
+import Data.ByteString (ByteString)
+import Hasp
+import Hasp.Lexer (StagedLexer, emit, emitInt, emitSlice, lexer, skip)
+import qualified Hasp.Lexer as L
+import qualified Hasp.Regex as R
+import Prelude hiding (seq)
+
+-- ---------------------------------------------------------------------------
+-- 1. Dyck (balanced parentheses pair counter)
+-- ---------------------------------------------------------------------------
+
+data DyckTok a where
+  DLP :: DyckTok ()
+  DRP :: DyckTok ()
+
+$(deriveToken ''DyckTok)
+
+dyckLexer :: StagedLexer ByteString DyckTok
+dyckLexer =
+  lexer
+    [ R.char '(' L.==> emit DLP
+    , R.char ')' L.==> emit DRP
+    ]
+
+dyckGrammar :: StagedGrammar DyckTok Int
+dyckGrammar = fix $ \p ->
+  epsL 0
+    <|> ([||\x y -> x + y + 1||] <$$> between (tok DLP) (tok DRP) p <@@> p)
+
+-- ---------------------------------------------------------------------------
+-- 2. S-Expressions (atom counter, matching flap §6)
+-- ---------------------------------------------------------------------------
+
+data SexpTok a where
+  SexpLP :: SexpTok ()
+  SexpRP :: SexpTok ()
+  SexpAtom :: SexpTok ()
+
+$(deriveToken ''SexpTok)
+
+sexpLexer :: StagedLexer ByteString SexpTok
+sexpLexer =
+  lexer
+    [ R.plus R.space L.==> skip
+    , R.char '(' L.==> emit SexpLP
+    , R.char ')' L.==> emit SexpRP
+    , R.alpha <> R.star R.alphaNum L.==> emit SexpAtom
+    ]
+
+sexpGrammar :: StagedGrammar SexpTok Int
+sexpGrammar = fix $ \p ->
+  between (tok SexpLP) (tok SexpRP) (manyFoldL [||(+)||] [||0||] p)
+    <|> (tok SexpAtom $>> [||1||])
+
+-- ---------------------------------------------------------------------------
+-- 3. JSON (object counter on stream of JSON messages, matching flap §6)
+-- ---------------------------------------------------------------------------
+
+data JsonTok a where
+  JLBrace :: JsonTok ()
+  JRBrace :: JsonTok ()
+  JLBracket :: JsonTok ()
+  JRBracket :: JsonTok ()
+  JColon :: JsonTok ()
+  JComma :: JsonTok ()
+  JBool :: JsonTok ()
+  JNull :: JsonTok ()
+  JNum :: JsonTok ()
+  JStr :: JsonTok ()
+
+$(deriveToken ''JsonTok)
+
+jsonLexer :: StagedLexer ByteString JsonTok
+jsonLexer =
+  lexer
+    [ R.plus (R.oneOf " \t\n\r") L.==> skip
+    , R.char '{' L.==> emit JLBrace
+    , R.char '}' L.==> emit JRBrace
+    , R.char '[' L.==> emit JLBracket
+    , R.char ']' L.==> emit JRBracket
+    , R.char ':' L.==> emit JColon
+    , R.char ',' L.==> emit JComma
+    , R.string "true" L.==> emit JBool
+    , R.string "false" L.==> emit JBool
+    , R.string "null" L.==> emit JNull
+    , jsonNum L.==> emit JNum
+    , jsonStr L.==> emit JStr
+    ]
+ where
+  jsonNum =
+    R.opt (R.char '-')
+      <> (R.char '0' R.<|> (R.charRange '1' '9' <> R.star R.digit))
+      <> R.opt (R.char '.' <> R.plus R.digit)
+      <> R.opt (R.oneOf "eE" <> R.opt (R.oneOf "+-") <> R.plus R.digit)
+  jsonStr =
+    R.char '"'
+      <> R.star
+        ( R.noneOf "\"\\"
+            R.<|> (R.char '\\' <> (R.oneOf "\"\\/bfnrt" R.<|> (R.char 'u' <> R.rep 4 R.hexDigit)))
+        )
+      <> R.char '"'
+
+jsonGrammar :: StagedGrammar JsonTok Int
+jsonGrammar = manyFoldL [||(+)||] [||0||] jsonVal
+ where
+  jsonVal = fix $ \val ->
+    let kv = tok JStr *>> tok JColon *>> val
+        obj = [||(+ 1)||] <$$> between (tok JLBrace) (tok JRBrace) (sepByFoldL [||(+)||] [||0||] kv (tok JComma))
+        arr = between (tok JLBracket) (tok JRBracket) (sepByFoldL [||(+)||] [||0||] val (tok JComma))
+     in choice
+          [ obj
+          , arr
+          , tok JStr $>> [||0||]
+          , tok JNum $>> [||0||]
+          , tok JBool $>> [||0||]
+          , tok JNull $>> [||0||]
+          ]
+
+-- ---------------------------------------------------------------------------
+-- 4. PPM (Netpbm P3 semantic validator: pixel count & color range, flap §6)
+-- ---------------------------------------------------------------------------
+
+data PpmTok a where
+  PpmMagic :: PpmTok ()
+  PpmInt :: PpmTok Int
+
+$(deriveToken ''PpmTok)
+
+data PpmAcc = PpmAcc !Int !Int
+  deriving (Show, Eq)
+
+ppmLexer :: StagedLexer ByteString PpmTok
+ppmLexer =
+  lexer
+    [ (R.plus (R.oneOf " \t\n\r") R.<|> (R.char '#' <> R.star (R.noneOf "\n\r"))) L.==> skip
+    , R.string "P3" L.==> emit PpmMagic
+    , R.plus R.digit L.==> emitInt PpmInt
+    ]
+
+ppmGrammar :: StagedGrammar PpmTok Bool
+ppmGrammar =
+  [||\w h maxv (PpmAcc cnt maxSeen) -> cnt == w * h * 3 && maxSeen <= maxv||]
+    <$$> (tok PpmMagic *>> tok PpmInt)
+    <@@> tok PpmInt
+    <@@> tok PpmInt
+    <@@> manyFoldL [||\(PpmAcc c m) v -> PpmAcc (c + 1) (max m v)||] [||PpmAcc 0 0||] (tok PpmInt)
+
+-- ---------------------------------------------------------------------------
+-- 5. CSV (RFC 4180 with escaped "" quotes and mandatory CRLF, flap §6)
+-- ---------------------------------------------------------------------------
+
+data CsvTok a where
+  CsvComma :: CsvTok ()
+  CsvCRLF :: CsvTok ()
+  CsvField :: CsvTok ()
+
+$(deriveToken ''CsvTok)
+
+data CsvAcc = CsvAcc !Int !Int !Bool
+  deriving (Show, Eq)
+
+csvLexer :: StagedLexer ByteString CsvTok
+csvLexer =
+  lexer
+    [ R.string "\r\n" L.==> emit CsvCRLF
+    , R.char ',' L.==> emit CsvComma
+    , quotedField L.==> emit CsvField
+    , plainField L.==> emit CsvField
+    ]
+ where
+  quotedField = R.char '"' <> R.star (R.noneOf "\"" R.<|> R.string "\"\"") <> R.char '"'
+  plainField = R.plus (R.noneOf ",\"\r\n")
+
+csvGrammar :: StagedGrammar CsvTok Int
+csvGrammar =
+  [||\(CsvAcc rows _ ok) -> if ok then rows else -1||]
+    <$$> manyFoldL
+      [||
+      \(CsvAcc rows cols ok) rowCols ->
+        if rows == 0
+          then CsvAcc 1 rowCols True
+          else CsvAcc (rows + 1) cols (ok && rowCols == cols)
+      ||]
+      [||CsvAcc 0 0 True||]
+      csvRow
+ where
+  csvRow =
+    ([||(+ 1)||] <$$> (tok CsvField *>> countMany (tok CsvComma *>> tok CsvField)))
+      <<* tok CsvCRLF
+
+-- ---------------------------------------------------------------------------
+-- 6. Arith / IntExp (arithmetic, comparison, let-binding, if-branching, flap §6)
+-- ---------------------------------------------------------------------------
+
+data ArithTok a where
+  AKwLet :: ArithTok ()
+  AKwIn :: ArithTok ()
+  AKwIf :: ArithTok ()
+  AKwThen :: ArithTok ()
+  AKwElse :: ArithTok ()
+  AInt :: ArithTok Int
+  AVar :: ArithTok ByteString
+  APlus :: ArithTok ()
+  AMinus :: ArithTok ()
+  AMul :: ArithTok ()
+  AEq :: ArithTok ()
+  ALP :: ArithTok ()
+  ARP :: ArithTok ()
+
+$(deriveToken ''ArithTok)
+
+type ArithEnv = [(ByteString, Int)]
+
+lookupVar :: ByteString -> ArithEnv -> Int
+lookupVar k = go
+ where
+  go [] = 0
+  go ((v, n) : rest)
+    | v == k = n
+    | otherwise = go rest
+
+arithLexer :: StagedLexer ByteString ArithTok
+arithLexer =
+  lexer
+    [ R.plus R.space L.==> skip
+    , R.string "let" L.==> emit AKwLet
+    , R.string "in" L.==> emit AKwIn
+    , R.string "if" L.==> emit AKwIf
+    , R.string "then" L.==> emit AKwThen
+    , R.string "else" L.==> emit AKwElse
+    , R.plus R.digit L.==> emitInt AInt
+    , R.lower <> R.star R.alphaNum L.==> emitSlice AVar
+    , R.char '+' L.==> emit APlus
+    , R.char '-' L.==> emit AMinus
+    , R.char '*' L.==> emit AMul
+    , R.char '=' L.==> emit AEq
+    , R.char '(' L.==> emit ALP
+    , R.char ')' L.==> emit ARP
+    ]
+
+arithGrammar :: StagedGrammar ArithTok Int
+arithGrammar =
+  [||\f -> f []||] <$$> arithExpr
+ where
+  arithExpr :: StagedGrammar ArithTok (ArithEnv -> Int)
+  arithExpr = fix $ \expr ->
+    let ifExpr =
+          [||\c t e env -> if c env /= 0 then t env else e env||]
+            <$$> (tok AKwIf *>> expr)
+            <@@> (tok AKwThen *>> expr)
+            <@@> (tok AKwElse *>> expr)
+        letExpr =
+          [||\v rhs body env -> let !val = rhs env in body ((v, val) : env)||]
+            <$$> (tok AKwLet *>> tok AVar)
+            <@@> (tok AEq *>> expr)
+            <@@> (tok AKwIn *>> expr)
+        atom =
+          choice
+            [ [||\n _ -> n||] <$$> tok AInt
+            , [||\v env -> lookupVar v env||] <$$> tok AVar
+            , between (tok ALP) (tok ARP) expr
+            ]
+        mul = chainl1 atom (tok AMul $>> [||\f g env -> f env * g env||])
+        addOp =
+          (tok APlus $>> [||\f g env -> f env + g env||])
+            <|> (tok AMinus $>> [||\f g env -> f env - g env||])
+        add = chainl1 mul addOp
+        cmp = chainl1 add (tok AEq $>> [||\f g env -> if f env == g env then 1 else 0||])
+     in choice [ifExpr, letExpr, cmp]
+
+-- ---------------------------------------------------------------------------
+-- 7. PGN (Portable Game Notation chess corpus: result tally, flap §6)
+-- ---------------------------------------------------------------------------
+
+data PgnTok a where
+  PgnLBrack :: PgnTok ()
+  PgnRBrack :: PgnTok ()
+  PgnStr :: PgnTok ()
+  PgnMoveNum :: PgnTok ()
+  PgnSym :: PgnTok ()
+  PgnWhite :: PgnTok ()
+  PgnBlack :: PgnTok ()
+  PgnDraw :: PgnTok ()
+  PgnStar :: PgnTok ()
+
+$(deriveToken ''PgnTok)
+
+data PgnTally = PgnTally !Int !Int !Int !Int
+  deriving (Show, Eq)
+
+instance NFData PgnTally where
+  rnf (PgnTally _ _ _ _) = ()
+
+addPgn :: PgnTally -> PgnTally -> PgnTally
+addPgn (PgnTally w1 b1 d1 u1) (PgnTally w2 b2 d2 u2) =
+  PgnTally (w1 + w2) (b1 + b2) (d1 + d2) (u1 + u2)
+
+pgnLexer :: StagedLexer ByteString PgnTok
+pgnLexer =
+  lexer
+    [ R.plus (R.oneOf " \t\r\n") L.==> skip
+    , R.char '[' L.==> emit PgnLBrack
+    , R.char ']' L.==> emit PgnRBrack
+    , pgnStr L.==> emit PgnStr
+    , R.string "1-0" L.==> emit PgnWhite
+    , R.string "0-1" L.==> emit PgnBlack
+    , R.string "1/2-1/2" L.==> emit PgnDraw
+    , R.char '*' L.==> emit PgnStar
+    , R.plus R.digit <> R.char '.' L.==> emit PgnMoveNum
+    , R.alpha <> R.star (R.alphaNum R.<|> R.oneOf "-+#=!?") L.==> emit PgnSym
+    ]
+ where
+  pgnStr = R.char '"' <> R.star (R.noneOf "\"\\" R.<|> (R.char '\\' <> R.anyByte)) <> R.char '"'
+
+pgnGrammar :: StagedGrammar PgnTok PgnTally
+pgnGrammar = manyFoldL [||addPgn||] [||PgnTally 0 0 0 0||] pgnGame
+ where
+  pgnTag = tok PgnLBrack *>> tok PgnSym *>> tok PgnStr *>> tok PgnRBrack
+  pgnMove = tok PgnMoveNum *>> tok PgnSym *>> option (tok PgnSym)
+  pgnResult =
+    choice
+      [ tok PgnWhite $>> [||PgnTally 1 0 0 0||]
+      , tok PgnBlack $>> [||PgnTally 0 1 0 0||]
+      , tok PgnDraw $>> [||PgnTally 0 0 1 0||]
+      , tok PgnStar $>> [||PgnTally 0 0 0 1||]
+      ]
+  movesThenResult = fix $ \m -> (pgnMove *>> m) <|> pgnResult
+  pgnGame = skipSome pgnTag *>> movesThenResult

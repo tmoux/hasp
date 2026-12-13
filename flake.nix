@@ -57,6 +57,8 @@
               hpkgs.cabal-gild
               hpkgs.ghcid
               hpkgs.tasty-discover
+              hpkgs.alex
+              hpkgs.happy
               pkg-config
               zlib
             ];

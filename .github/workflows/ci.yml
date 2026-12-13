@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+jobs:
+  cabal:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: haskell-actions/setup@v2
+        with:
+          ghc-version: "9.12.2"
+          cabal-version: "3.14"
+      - name: Install alex and happy
+        run: cabal install alex happy --install-method=copy --overwrite-policy=always
+      - name: Update Hackage index
+        run: cabal update
+      - name: Build all targets (lib, exe, test, bench)
+        run: cabal build all
+      - name: Run test suite
+        run: cabal test --test-show-details=direct
+      - name: Cross-check benchmark parsers
+        run: cabal bench --benchmark-options=--verify
+
+  nix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v30
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+      - name: Run nix flake check
+        run: nix flake check
