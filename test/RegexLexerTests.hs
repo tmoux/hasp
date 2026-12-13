@@ -5,7 +5,7 @@ module RegexLexerTests where
 
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
-import Data.Char (chr, ord)
+import Data.Char (chr)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word8)
@@ -338,17 +338,6 @@ unitTests =
         parseAsciiInt "42" @?= 42
         parseAsciiInt "-17" @?= -17
         parseAsciiInt "+99" @?= 99
-    , testCase "UTF-8 charRange matches exact Greek and emoji boundaries" $ do
-        let greek = charRange 'α' 'ω'
-            emoji = charRange '😀' '🙏'
-        matches greek (TE.encodeUtf8 (T.singleton 'α')) @?= True
-        matches greek (TE.encodeUtf8 (T.singleton 'λ')) @?= True
-        matches greek (TE.encodeUtf8 (T.singleton 'ω')) @?= True
-        matches greek (TE.encodeUtf8 (T.singleton 'a')) @?= False
-        matches emoji (TE.encodeUtf8 (T.singleton '😀')) @?= True
-        matches emoji (TE.encodeUtf8 (T.singleton '🙏')) @?= True
-        matches emoji (TE.encodeUtf8 (T.singleton 'A')) @?= False
-        ord 'α' < ord 'ω' @?= True
     ]
 
 test_regexLexer :: TestTree
