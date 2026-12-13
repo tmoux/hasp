@@ -2,13 +2,14 @@ module Hasp.Typecheck (
   TypeError (..),
   prettyTypeError,
   TCMonad,
+  runTC,
   makeAllGuarded,
   typeof,
   typecheck,
 ) where
 
 import Control.Monad (unless)
-import Control.Monad.Except (Except, throwError)
+import Control.Monad.Except (Except, runExcept, throwError)
 import qualified Data.Bifunctor as Bifunctor
 import Data.Functor.Const (Const (..))
 import Data.List (intercalate)
@@ -92,6 +93,9 @@ prettyTypeError = \case
   showTokList s = "[" <> intercalate ", " (S.toList s) <> "]"
 
 type TCMonad = Except TypeError
+
+runTC :: TCMonad a -> Either TypeError a
+runTC = runExcept
 
 makeAllGuarded :: HList (Const (Tp t)) ctx -> HList (Const (Tp t)) ctx
 makeAllGuarded = hmap (Bifunctor.first makeGuarded)

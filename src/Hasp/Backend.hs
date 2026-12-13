@@ -1,6 +1,7 @@
 {-# LANGUAGE MagicHash #-}
 {-# LANGUAGE PolyKinds #-}
 {-# LANGUAGE TemplateHaskellQuotes #-}
+{-# LANGUAGE UnboxedTuples #-}
 
 module Hasp.Backend (
   InputBackend (..),
@@ -46,6 +47,8 @@ data InputBackend (s :: Type) where
       backendDrop :: Code Q owner -> Code Q Int# -> Code Q Int# -> Code Q s
     , -- | Parse ASCII base-10 'Int' directly from @(buf, start#, end#)@ without slicing.
       backendParseInt :: Code Q buf -> Code Q Int# -> Code Q Int# -> Code Q Int
+    , -- | Single-pass unsigned ASCII base-10 scanner: @(buf, initAcc#, i#, end#) -> (# val#, endPos# #)@.
+      backendScanUInt :: Code Q buf -> Code Q Int# -> Code Q Int# -> Code Q Int# -> Code Q (# Int#, Int# #)
     , -- | Cold 'ParseError' constructor.
       backendColdError ::
         Code Q String ->
@@ -95,6 +98,7 @@ byteStringBackend =
     , backendSlice = \owner s e -> [||sliceBS $$owner $$s $$e||]
     , backendDrop = \owner pos end -> [||sliceBS $$owner $$pos $$end||]
     , backendParseInt = \buf s e -> [||parseIntAddr $$buf $$s $$e||]
+    , backendScanUInt = \buf acc i end -> [||scanUIntAddr# $$buf $$acc $$i $$end||]
     , backendColdError = \srcName owner baseOff failOff errId errTbl ->
         [||coldErrorBS $$srcName $$owner (I# $$baseOff) (I# $$failOff) (I# $$errId) $$errTbl||]
     , backendColdTrailingError = \srcName owner baseOff failOff ->
@@ -114,6 +118,7 @@ textBackend =
     , backendSlice = \owner s e -> [||sliceText $$owner $$s $$e||]
     , backendDrop = \owner pos end -> [||sliceText $$owner $$pos $$end||]
     , backendParseInt = \buf s e -> [||parseIntByteArray $$buf $$s $$e||]
+    , backendScanUInt = \buf acc i end -> [||scanUIntByteArray# $$buf $$acc $$i $$end||]
     , backendColdError = \srcName owner baseOff failOff errId errTbl ->
         [||coldErrorText $$srcName $$owner (I# $$baseOff) (I# $$failOff) (I# $$errId) $$errTbl||]
     , backendColdTrailingError = \srcName owner baseOff failOff ->
@@ -133,6 +138,7 @@ shortByteStringBackend =
     , backendSlice = \owner s e -> [||sliceSBS $$owner $$s $$e||]
     , backendDrop = \owner pos end -> [||sliceSBS $$owner $$pos $$end||]
     , backendParseInt = \buf s e -> [||parseIntByteArray $$buf $$s $$e||]
+    , backendScanUInt = \buf acc i end -> [||scanUIntByteArray# $$buf $$acc $$i $$end||]
     , backendColdError = \srcName owner baseOff failOff errId errTbl ->
         [||coldErrorSBS $$srcName $$owner (I# $$baseOff) (I# $$failOff) (I# $$errId) $$errTbl||]
     , backendColdTrailingError = \srcName owner baseOff failOff ->
@@ -151,6 +157,7 @@ stringBackend =
     , backendSlice = \owner s e -> [||sliceStringFromBS $$owner $$s $$e||]
     , backendDrop = \owner pos end -> [||sliceStringFromBS $$owner $$pos $$end||]
     , backendParseInt = \buf s e -> [||parseIntAddr $$buf $$s $$e||]
+    , backendScanUInt = \buf acc i end -> [||scanUIntAddr# $$buf $$acc $$i $$end||]
     , backendColdError = \srcName owner baseOff failOff errId errTbl ->
         [||coldErrorString $$srcName $$owner (I# $$baseOff) (I# $$failOff) (I# $$errId) $$errTbl||]
     , backendColdTrailingError = \srcName owner baseOff failOff ->

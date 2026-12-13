@@ -74,4 +74,17 @@ test_errors =
                 , "expecting atom, '(', or ')'"
                 ]
         rendered @?= expected
+    , testCase "prettyParseError horizontally windows very long single-line inputs" $ do
+        let src = BS.replicate 200 97 <> BS.singleton 33 <> BS.replicate 50 98
+            err = makeParseError "long.txt" src 200 (Just (UnexpectedByte 33)) [TokenItem "'a'"]
+            rendered = prettyParseError src err
+            ls = lines rendered
+        -- Snippet line should be bounded with ellipsis and caret aligned under '!'
+        case ls of
+          (_ : _ : snippetLine : caretLine : _) -> do
+            assertBool ("expected compact windowed line, got length " <> show (length snippetLine)) (length snippetLine < 140)
+            assertBool "expected leading ellipsis" ("..." `elem` [take 3 (drop 4 snippetLine)])
+            let caretIdx = length (takeWhile (/= '^') caretLine)
+            (snippetLine !! caretIdx) @?= '!'
+          _ -> assertFailure ("unexpected rendered error:\n" <> rendered)
     ]

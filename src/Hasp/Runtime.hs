@@ -12,6 +12,7 @@ module Hasp.Runtime (
   readByteAddr#,
   sliceBS,
   parseIntAddr,
+  scanUIntAddr#,
   coldErrorBS,
   coldTrailingErrorBS,
 
@@ -20,6 +21,7 @@ module Hasp.Runtime (
   readByteArray#,
   sliceText,
   parseIntByteArray,
+  scanUIntByteArray#,
   coldErrorText,
   coldTrailingErrorText,
 
@@ -40,6 +42,7 @@ module Hasp.Runtime (
   eqInt#,
   geInt#,
   addInt#,
+  subInt#,
 
   -- * Error table builder
   buildErrorTable,
@@ -73,6 +76,7 @@ import GHC.Exts (
   touch#,
   word2Int#,
   word8ToWord#,
+  (*#),
   (+#),
   (-#),
   (==#),
@@ -109,6 +113,10 @@ geInt# = (>=#)
 {-# INLINE addInt# #-}
 addInt# :: Int# -> Int# -> Int#
 addInt# = (+#)
+
+{-# INLINE subInt# #-}
+subInt# :: Int# -> Int# -> Int#
+subInt# = (-#)
 
 -- ---------------------------------------------------------------------------
 -- ByteString backend primitives
@@ -150,6 +158,20 @@ parseIntAddr addr# start# end#
         let b# = readByteAddr# addr# i#
             d# = b# -# 48#
          in go (i# +# 1#) ((acc# +# acc# +# acc# +# acc# +# acc#) +# (acc# +# acc# +# acc# +# acc# +# acc#) +# d#)
+
+{-# INLINE scanUIntAddr# #-}
+scanUIntAddr# :: Addr# -> Int# -> Int# -> Int# -> (# Int#, Int# #)
+scanUIntAddr# addr# acc0# i0# end# = go acc0# i0#
+ where
+  go acc# i# =
+    case i# >=# end# of
+      1# -> (# acc#, i# #)
+      _ ->
+        let !b# = readByteAddr# addr# i#
+            !d# = b# -# 48#
+         in case leWord# (int2Word# d#) 9## of
+              1# -> go ((acc# *# 10#) +# d#) (i# +# 1#)
+              _ -> (# acc#, i# #)
 
 {-# NOINLINE coldErrorBS #-}
 coldErrorBS :: String -> ByteString -> Int -> Int -> Int -> IM.IntMap [ErrorItem] -> ParseError
@@ -206,6 +228,20 @@ parseIntByteArray ba# start# end#
         let b# = readByteArray# ba# i#
             d# = b# -# 48#
          in go (i# +# 1#) ((acc# +# acc# +# acc# +# acc# +# acc#) +# (acc# +# acc# +# acc# +# acc# +# acc#) +# d#)
+
+{-# INLINE scanUIntByteArray# #-}
+scanUIntByteArray# :: ByteArray# -> Int# -> Int# -> Int# -> (# Int#, Int# #)
+scanUIntByteArray# ba# acc0# i0# end# = go acc0# i0#
+ where
+  go acc# i# =
+    case i# >=# end# of
+      1# -> (# acc#, i# #)
+      _ ->
+        let !b# = readByteArray# ba# i#
+            !d# = b# -# 48#
+         in case leWord# (int2Word# d#) 9## of
+              1# -> go ((acc# *# 10#) +# d#) (i# +# 1#)
+              _ -> (# acc#, i# #)
 
 {-# NOINLINE coldErrorText #-}
 coldErrorText :: String -> Text -> Int -> Int -> Int -> IM.IntMap [ErrorItem] -> ParseError

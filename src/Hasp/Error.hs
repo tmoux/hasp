@@ -126,10 +126,11 @@ prettyParseError bs err =
       <> show pos.sourceColumn
       <> ":"
 
-  lineStr = extractLine bs pos.sourceLine
+  rawLineStr = extractLine bs pos.sourceLine
   lineNumStr = show pos.sourceLine
   gutterPad = replicate (length lineNumStr) ' '
-  caretCol = max 1 pos.sourceColumn
+  rawCaretCol = max 1 pos.sourceColumn
+  (lineStr, caretCol) = windowLine 120 rawLineStr rawCaretCol
   caretPad =
     [ if c == '\t' then '\t' else ' '
     | c <- take (caretCol - 1) lineStr
@@ -165,6 +166,20 @@ extractLine bs targetLine =
   stripCR s = case reverse s of
     '\r' : rest -> reverse rest
     _ -> s
+
+windowLine :: Int -> String -> Int -> (String, Int)
+windowLine maxWidth line col
+  | len <= maxWidth = (line, col)
+  | otherwise =
+      let half = maxWidth `div` 2
+          start0 = max 0 (min (len - maxWidth) (col - 1 - half))
+          end0 = min len (start0 + maxWidth)
+          prefix = if start0 > 0 then "..." else ""
+          suffix = if end0 < len then "..." else ""
+          sliced = take (end0 - start0) (drop start0 line)
+       in (prefix <> sliced <> suffix, col - start0 + length prefix)
+ where
+  len = length line
 
 formatOrList :: [String] -> String
 formatOrList = \case
