@@ -11,28 +11,37 @@ import Baselines.Attoparsec (
   arithAttoparsec,
   csvAttoparsec,
   dyckAttoparsec,
+  httpAttoparsec,
   jsonAttoparsec,
   pgnAttoparsec,
   ppmAttoparsec,
+  promAttoparsec,
   sexpAttoparsec,
+  tomlAttoparsec,
  )
 import Baselines.Flatparse (
   arithFlatparse,
   csvFlatparse,
   dyckFlatparse,
+  httpFlatparse,
   jsonFlatparse,
   pgnFlatparse,
   ppmFlatparse,
+  promFlatparse,
   sexpFlatparse,
+  tomlFlatparse,
  )
 import Baselines.Megaparsec (
   arithMegaparsec,
   csvMegaparsec,
   dyckMegaparsec,
+  httpMegaparsec,
   jsonMegaparsec,
   pgnMegaparsec,
   ppmMegaparsec,
+  promMegaparsec,
   sexpMegaparsec,
+  tomlMegaparsec,
  )
 import Baselines.Parsec (
   csvParsec,
@@ -42,6 +51,7 @@ import Baselines.Parsec (
   sexpParsec,
  )
 import Bench.CsvGen (genCsv)
+import Bench.RealWorldGen (genHttp, genProm, genToml)
 import Control.Monad (forM_, unless)
 import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
@@ -56,14 +66,20 @@ import HaspCompiled (
   csvUnfused,
   dyckFused,
   dyckUnfused,
+  httpFused,
+  httpUnfused,
   jsonFused,
   jsonUnfused,
   pgnFused,
   pgnUnfused,
   ppmFused,
   ppmUnfused,
+  promFused,
+  promUnfused,
   sexpFused,
   sexpUnfused,
+  tomlFused,
+  tomlUnfused,
  )
 import System.Exit (exitFailure)
 import Text.Printf (printf)
@@ -108,6 +124,9 @@ verifyAll = do
   jsonBS <- BS.readFile "bench/data/json/collect_80.json"
   ppmBS <- BS.readFile "bench/data/ppm/popl2019_twitter_avatar_40x40.ppm"
   let csvBS = genCsv 1000 10
+      httpBS = genHttp 200
+      tomlBS = genToml 200
+      promBS = genProm 100
   arithBS <- BS.readFile "bench/data/intexp/intexp.262144"
   pgnBS <- BS.readFile "bench/data/pgn/1610-1899_125k.pgn"
 
@@ -183,13 +202,40 @@ verifyAll = do
           , ("attoparsec", pgnAttoparsec)
           , ("megaparsec", pgnMegaparsec)
           ]
+      , checkSuite
+          "http (200 pipelined HTTP/1.1 requests)"
+          httpBS
+          [ ("hasp-fused", wrapHasp httpFused)
+          , ("hasp-unfused", wrapHasp httpUnfused)
+          , ("flatparse", httpFlatparse)
+          , ("attoparsec", httpAttoparsec)
+          , ("megaparsec", httpMegaparsec)
+          ]
+      , checkSuite
+          "toml (200 sections config)"
+          tomlBS
+          [ ("hasp-fused", wrapHasp tomlFused)
+          , ("hasp-unfused", wrapHasp tomlUnfused)
+          , ("flatparse", tomlFlatparse)
+          , ("attoparsec", tomlAttoparsec)
+          , ("megaparsec", tomlMegaparsec)
+          ]
+      , checkSuite
+          "prom (100 metric families)"
+          promBS
+          [ ("hasp-fused", wrapHasp promFused)
+          , ("hasp-unfused", wrapHasp promUnfused)
+          , ("flatparse", promFlatparse)
+          , ("attoparsec", promAttoparsec)
+          , ("megaparsec", promMegaparsec)
+          ]
       ]
 
   printCompileStats
   unless (and checks) $ do
     putStrLn "ERROR: One or more benchmark parser verifications failed!"
     exitFailure
-  putStrLn "All 7 benchmark suites verified with 100% agreement across all parsers."
+  putStrLn "All 10 benchmark suites verified with 100% agreement across all parsers."
 
 printCompileStats :: IO ()
 printCompileStats = do

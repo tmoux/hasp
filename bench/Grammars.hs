@@ -332,3 +332,149 @@ pgnGrammar = manyFoldL [||addPgn||] [||PgnTally 0 0 0 0||] pgnGame
       ]
   movesThenResult = fix $ \m -> (pgnMove *>> m) <|> pgnResult
   pgnGame = skipSome pgnTag *>> movesThenResult
+
+-- ---------------------------------------------------------------------------
+-- 8. HTTP/1.1 (pipelined requests & headers, RFC 9112)
+-- ---------------------------------------------------------------------------
+
+data HttpTok a where
+  HttpCRLF :: HttpTok ()
+  HttpVersion :: HttpTok ()
+  HttpMethod :: HttpTok ()
+  HttpTarget :: HttpTok ()
+  HttpHeaderName :: HttpTok ()
+  HttpHeaderVal :: HttpTok ()
+
+$(deriveToken ''HttpTok)
+
+httpLexer :: StagedLexer ByteString HttpTok
+httpLexer =
+  lexer
+    [ R.string "\r\n" L.==> emit HttpCRLF
+    , R.string "HTTP/1." <> R.oneOf "01" <> R.string "\r\n" L.==> emit HttpVersion
+    , ( R.string "GET"
+          R.<|> R.string "POST"
+          R.<|> R.string "PUT"
+          R.<|> R.string "DELETE"
+          R.<|> R.string "HEAD"
+          R.<|> R.string "PATCH"
+          R.<|> R.string "OPTIONS"
+      )
+        <> R.char ' '
+        L.==> emit HttpMethod
+    , R.char '/' <> R.star (R.noneOf " \r\n") <> R.char ' ' L.==> emit HttpTarget
+    , R.alpha <> R.star (R.alphaNum R.<|> R.char '-') <> R.char ':' L.==> emit HttpHeaderName
+    , R.plus (R.oneOf " \t") <> R.star (R.noneOf "\r\n") <> R.string "\r\n" L.==> emit HttpHeaderVal
+    ]
+
+-- | Counts total headers across a stream of pipelined HTTP/1.1 requests.
+httpGrammar :: StagedGrammar HttpTok Int
+httpGrammar = manyFoldL [||(+)||] [||0||] httpReq
+ where
+  httpHeader = tok HttpHeaderName *>> tok HttpHeaderVal
+  httpReq =
+    (tok HttpMethod *>> tok HttpTarget *>> tok HttpVersion *>> countMany httpHeader)
+      <<* tok HttpCRLF
+
+-- ---------------------------------------------------------------------------
+-- 9. TOML-subset configuration (sections, comments, typed values, nested arrays)
+-- ---------------------------------------------------------------------------
+
+data TomlTok a where
+  TomlLBrack :: TomlTok ()
+  TomlRBrack :: TomlTok ()
+  TomlEq :: TomlTok ()
+  TomlComma :: TomlTok ()
+  TomlDot :: TomlTok ()
+  TomlBool :: TomlTok ()
+  TomlInt :: TomlTok ()
+  TomlStr :: TomlTok ()
+  TomlIdent :: TomlTok ()
+
+$(deriveToken ''TomlTok)
+
+tomlLexer :: StagedLexer ByteString TomlTok
+tomlLexer =
+  lexer
+    [ (R.plus (R.oneOf " \t\r\n") R.<|> (R.char '#' <> R.star (R.noneOf "\r\n"))) L.==> skip
+    , R.char '[' L.==> emit TomlLBrack
+    , R.char ']' L.==> emit TomlRBrack
+    , R.char '=' L.==> emit TomlEq
+    , R.char ',' L.==> emit TomlComma
+    , R.char '.' L.==> emit TomlDot
+    , (R.string "true" R.<|> R.string "false") L.==> emit TomlBool
+    , R.opt (R.char '-') <> R.plus R.digit L.==> emit TomlInt
+    , tomlStr L.==> emit TomlStr
+    , (R.alpha R.<|> R.char '_') <> R.star (R.alphaNum R.<|> R.oneOf "_-") L.==> emit TomlIdent
+    ]
+ where
+  tomlStr =
+    R.char '"'
+      <> R.star (R.noneOf "\"\\\r\n" R.<|> (R.char '\\' <> R.oneOf "\"\\bfnrt"))
+      <> R.char '"'
+
+-- | Counts total key-value entries across all sections.
+tomlGrammar :: StagedGrammar TomlTok Int
+tomlGrammar = manyFoldL [||(+)||] [||0||] (tomlSection <|> tomlKV)
+ where
+  tomlSection =
+    between (tok TomlLBrack) (tok TomlRBrack) (tok TomlIdent *>> skipMany (tok TomlDot *>> tok TomlIdent))
+      $>> [||0||]
+  tomlVal = fix $ \v ->
+    choice
+      [ tok TomlStr
+      , tok TomlInt
+      , tok TomlBool
+      , between (tok TomlLBrack) (tok TomlRBrack) (sepByFoldL [||\() () -> ()||] [||()||] v (tok TomlComma))
+      ]
+  tomlKV = (tok TomlIdent *>> tok TomlEq *>> tomlVal) $>> [||1||]
+
+-- ---------------------------------------------------------------------------
+-- 10. Prometheus text exposition format (observability metrics & labels)
+-- ---------------------------------------------------------------------------
+
+data PromTok a where
+  PromLBrace :: PromTok ()
+  PromRBrace :: PromTok ()
+  PromEq :: PromTok ()
+  PromComma :: PromTok ()
+  PromNum :: PromTok ()
+  PromStr :: PromTok ()
+  PromIdent :: PromTok ()
+
+$(deriveToken ''PromTok)
+
+promLexer :: StagedLexer ByteString PromTok
+promLexer =
+  lexer
+    [ (R.plus (R.oneOf " \t\r\n") R.<|> (R.char '#' <> R.star (R.noneOf "\r\n"))) L.==> skip
+    , R.char '{' L.==> emit PromLBrace
+    , R.char '}' L.==> emit PromRBrace
+    , R.char '=' L.==> emit PromEq
+    , R.char ',' L.==> emit PromComma
+    , promNum L.==> emit PromNum
+    , promStr L.==> emit PromStr
+    , (R.alpha R.<|> R.oneOf "_:") <> R.star (R.alphaNum R.<|> R.oneOf "_:") L.==> emit PromIdent
+    ]
+ where
+  promNum =
+    R.opt (R.char '-')
+      <> R.plus R.digit
+      <> R.opt (R.char '.' <> R.plus R.digit)
+      <> R.opt (R.oneOf "eE" <> R.opt (R.oneOf "+-") <> R.plus R.digit)
+  promStr =
+    R.char '"'
+      <> R.star (R.noneOf "\"\\\n" R.<|> (R.char '\\' <> R.oneOf "\"\\n"))
+      <> R.char '"'
+
+-- | Counts total samples + labels across a Prometheus exposition payload.
+promGrammar :: StagedGrammar PromTok Int
+promGrammar = manyFoldL [||(+)||] [||0||] promSample
+ where
+  labelPair = (tok PromIdent *>> tok PromEq *>> tok PromStr) $>> [||1||]
+  labelSet =
+    between (tok PromLBrace) (tok PromRBrace) (sepByFoldL [||(+)||] [||0||] labelPair (tok PromComma))
+  optLabels = labelSet <|> epsL 0
+  promSample =
+    ([||(+ 1)||] <$$> (tok PromIdent *>> optLabels))
+      <<* (tok PromNum *>> option (tok PromNum))

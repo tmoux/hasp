@@ -9,28 +9,37 @@ import Baselines.Attoparsec (
   arithAttoparsec,
   csvAttoparsec,
   dyckAttoparsec,
+  httpAttoparsec,
   jsonAttoparsec,
   pgnAttoparsec,
   ppmAttoparsec,
+  promAttoparsec,
   sexpAttoparsec,
+  tomlAttoparsec,
  )
 import Baselines.Flatparse (
   arithFlatparse,
   csvFlatparse,
   dyckFlatparse,
+  httpFlatparse,
   jsonFlatparse,
   pgnFlatparse,
   ppmFlatparse,
+  promFlatparse,
   sexpFlatparse,
+  tomlFlatparse,
  )
 import Baselines.Megaparsec (
   arithMegaparsec,
   csvMegaparsec,
   dyckMegaparsec,
+  httpMegaparsec,
   jsonMegaparsec,
   pgnMegaparsec,
   ppmMegaparsec,
+  promMegaparsec,
   sexpMegaparsec,
+  tomlMegaparsec,
  )
 import Baselines.Parsec (
   csvParsec,
@@ -40,6 +49,7 @@ import Baselines.Parsec (
   sexpParsec,
  )
 import Bench.CsvGen (genCsv)
+import Bench.RealWorldGen (genHttp, genProm, genToml)
 import Bench.Verify (printCompileStats, verifyAll)
 import Control.DeepSeq (NFData)
 import Criterion.Main (Benchmark, bench, bgroup, defaultMain, nf)
@@ -53,14 +63,20 @@ import HaspCompiled (
   csvUnfused,
   dyckFused,
   dyckUnfused,
+  httpFused,
+  httpUnfused,
   jsonFused,
   jsonUnfused,
   pgnFused,
   pgnUnfused,
   ppmFused,
   ppmUnfused,
+  promFused,
+  promUnfused,
   sexpFused,
   sexpUnfused,
+  tomlFused,
+  tomlUnfused,
  )
 import System.Environment (getArgs)
 
@@ -83,7 +99,16 @@ main = do
   case args of
     ["--verify"] -> verifyAll
     ["--stats"] -> printCompileStats
+    ["--dump-corpora", dir] -> dumpCorpora dir
     _ -> runCriterion
+
+dumpCorpora :: FilePath -> IO ()
+dumpCorpora dir = do
+  BS.writeFile (dir <> "/csv_4k.csv") (genCsv 4000 10)
+  BS.writeFile (dir <> "/http_1k.http") (genHttp 1000)
+  BS.writeFile (dir <> "/toml_1k.toml") (genToml 1000)
+  BS.writeFile (dir <> "/prom_500.prom") (genProm 500)
+  putStrLn ("Dumped generated corpora to " <> dir)
 
 runCriterion :: IO ()
 runCriterion = do
@@ -93,6 +118,9 @@ runCriterion = do
   !json80 <- BS.readFile "bench/data/json/collect_80.json"
   !ppm160 <- BS.readFile "bench/data/ppm/popl2019_twitter_avatar_160x160.ppm"
   let !csv4k = genCsv 4000 10
+      !http1k = genHttp 1000
+      !toml1k = genToml 1000
+      !prom500 = genProm 500
   !arith256k <- BS.readFile "bench/data/intexp/intexp.262144"
   !pgn250k <- BS.readFile "bench/data/pgn/1610-1899_250k.pgn"
 
@@ -174,6 +202,30 @@ runCriterion = do
             , benchParser "flatparse" (mustStr pgnFlatparse) pgn250k
             , benchParser "attoparsec" (mustStr pgnAttoparsec) pgn250k
             , benchParser "megaparsec" (mustStr pgnMegaparsec) pgn250k
+            ]
+        , bgroup
+            ("http-" <> show (BS.length http1k) <> "B")
+            [ benchParser "hasp-fused" (mustHasp httpFused) http1k
+            , benchParser "hasp-unfused" (mustHasp httpUnfused) http1k
+            , benchParser "flatparse" (mustStr httpFlatparse) http1k
+            , benchParser "attoparsec" (mustStr httpAttoparsec) http1k
+            , benchParser "megaparsec" (mustStr httpMegaparsec) http1k
+            ]
+        , bgroup
+            ("toml-" <> show (BS.length toml1k) <> "B")
+            [ benchParser "hasp-fused" (mustHasp tomlFused) toml1k
+            , benchParser "hasp-unfused" (mustHasp tomlUnfused) toml1k
+            , benchParser "flatparse" (mustStr tomlFlatparse) toml1k
+            , benchParser "attoparsec" (mustStr tomlAttoparsec) toml1k
+            , benchParser "megaparsec" (mustStr tomlMegaparsec) toml1k
+            ]
+        , bgroup
+            ("prom-" <> show (BS.length prom500) <> "B")
+            [ benchParser "hasp-fused" (mustHasp promFused) prom500
+            , benchParser "hasp-unfused" (mustHasp promUnfused) prom500
+            , benchParser "flatparse" (mustStr promFlatparse) prom500
+            , benchParser "attoparsec" (mustStr promAttoparsec) prom500
+            , benchParser "megaparsec" (mustStr promMegaparsec) prom500
             ]
         ]
     , bgroup

@@ -9,6 +9,9 @@ module Baselines.Megaparsec (
   csvMegaparsec,
   arithMegaparsec,
   pgnMegaparsec,
+  httpMegaparsec,
+  tomlMegaparsec,
+  promMegaparsec,
 ) where
 
 import Data.ByteString (ByteString)
@@ -423,3 +426,197 @@ pgnMegaparsec = runMP (goGames 0 0 0 0)
         skipWs
         _ <- optional skipSym
         goMoves w b d u
+
+-- ---------------------------------------------------------------------------
+-- 8. HTTP/1.1
+-- ---------------------------------------------------------------------------
+
+httpMegaparsec :: ByteString -> Either String Int
+httpMegaparsec = runMP (goReqs 0)
+ where
+  isAlpha w = (w >= 65 && w <= 90) || (w >= 97 && w <= 122)
+  isHdrChar w = isAlpha w || (w >= 48 && w <= 57) || w == 45
+
+  goReqs :: Int -> MParser Int
+  goReqs !acc =
+    (httpReq >>= \ !n -> goReqs (acc + n)) <|> pure acc
+
+  httpReq :: MParser Int
+  httpReq = do
+    _ <-
+      try (chunk "GET ")
+        <|> try (chunk "POST ")
+        <|> try (chunk "PUT ")
+        <|> try (chunk "DELETE ")
+        <|> try (chunk "PATCH ")
+        <|> try (chunk "HEAD ")
+        <|> chunk "OPTIONS "
+    _ <- single 47
+    skipWhileP (\w -> w /= 32 && w /= 13 && w /= 10)
+    _ <- single 32
+    _ <- try (chunk "HTTP/1.1\r\n") <|> chunk "HTTP/1.0\r\n"
+    goHeaders 0
+
+  goHeaders :: Int -> MParser Int
+  goHeaders !n =
+    (chunk "\r\n" *> pure n)
+      <|> do
+        _ <- satisfy isAlpha
+        skipWhileP isHdrChar
+        _ <- single 58
+        _ <- satisfy (\w -> w == 32 || w == 9)
+        skipWhileP (\w -> w == 32 || w == 9)
+        skipWhileP (\w -> w /= 13 && w /= 10)
+        _ <- chunk "\r\n"
+        goHeaders (n + 1)
+
+-- ---------------------------------------------------------------------------
+-- 9. TOML-subset
+-- ---------------------------------------------------------------------------
+
+tomlMegaparsec :: ByteString -> Either String Int
+tomlMegaparsec = runMP (goItems 0)
+ where
+  isWs w = w == 32 || w == 9 || w == 13 || w == 10
+  isDigit w = w >= 48 && w <= 57
+  isIdentStart w = (w >= 65 && w <= 90) || (w >= 97 && w <= 122) || w == 95
+  isIdentRest w = isIdentStart w || isDigit w || w == 45
+
+  skipWsComments :: MParser ()
+  skipWsComments = do
+    skipWhileP isWs
+    (single 35 *> skipWhileP (\w -> w /= 13 && w /= 10) *> skipWsComments)
+      <|> pure ()
+
+  skipIdent = satisfy isIdentStart *> skipWhileP isIdentRest
+
+  goItems :: Int -> MParser Int
+  goItems !acc = do
+    skipWsComments
+    (single 91 *> skipSection *> goItems acc)
+      <|> (skipIdent *> skipWsComments *> single 61 *> tomlVal *> goItems (acc + 1))
+      <|> pure acc
+
+  skipSection :: MParser ()
+  skipSection = skipWsComments *> skipIdent *> goDot
+   where
+    goDot = do
+      skipWsComments
+      (single 46 *> skipWsComments *> skipIdent *> goDot)
+        <|> (() <$ single 93)
+
+  tomlVal :: MParser ()
+  tomlVal = do
+    skipWsComments
+    (single 34 *> skipTomlStr)
+      <|> (single 91 *> skipArr)
+      <|> (() <$ chunk "true")
+      <|> (() <$ chunk "false")
+      <|> (optional (single 45) *> satisfy isDigit *> skipWhileP isDigit)
+
+  skipArr :: MParser ()
+  skipArr = do
+    skipWsComments
+    (() <$ single 93) <|> (tomlVal *> goRest)
+   where
+    goRest = do
+      skipWsComments
+      (single 44 *> tomlVal *> goRest) <|> (() <$ single 93)
+
+  skipTomlStr :: MParser ()
+  skipTomlStr = do
+    skipWhileP (\w -> w /= 34 && w /= 92 && w /= 13 && w /= 10)
+    w <- anySingle
+    case w of
+      34 -> pure ()
+      92 -> do
+        e <- anySingle
+        case e of
+          34 -> skipTomlStr
+          92 -> skipTomlStr
+          98 -> skipTomlStr
+          102 -> skipTomlStr
+          110 -> skipTomlStr
+          114 -> skipTomlStr
+          116 -> skipTomlStr
+          _ -> fail "invalid toml escape"
+      _ -> fail "unexpected byte in toml string"
+
+-- ---------------------------------------------------------------------------
+-- 10. Prometheus Exposition Format
+-- ---------------------------------------------------------------------------
+
+promMegaparsec :: ByteString -> Either String Int
+promMegaparsec = runMP (goSamples 0)
+ where
+  isWs w = w == 32 || w == 9 || w == 13 || w == 10
+  isDigit w = w >= 48 && w <= 57
+  isIdentStart w = (w >= 65 && w <= 90) || (w >= 97 && w <= 122) || w == 95 || w == 58
+  isIdentRest w = isIdentStart w || isDigit w
+
+  skipWsComments :: MParser ()
+  skipWsComments = do
+    skipWhileP isWs
+    (single 35 *> skipWhileP (\w -> w /= 13 && w /= 10) *> skipWsComments)
+      <|> pure ()
+
+  skipIdent = satisfy isIdentStart *> skipWhileP isIdentRest
+
+  skipNum :: MParser ()
+  skipNum = do
+    _ <- optional (single 45)
+    _ <- satisfy isDigit
+    skipWhileP isDigit
+    _ <- optional (single 46 *> satisfy isDigit *> skipWhileP isDigit)
+    _ <-
+      optional
+        ( satisfy (\c -> c == 101 || c == 69)
+            *> optional (satisfy (\c -> c == 43 || c == 45))
+            *> satisfy isDigit
+            *> skipWhileP isDigit
+        )
+    pure ()
+
+  skipPromStr :: MParser ()
+  skipPromStr = do
+    skipWhileP (\w -> w /= 34 && w /= 92 && w /= 10)
+    w <- anySingle
+    case w of
+      34 -> pure ()
+      92 -> do
+        e <- anySingle
+        case e of
+          34 -> skipPromStr
+          92 -> skipPromStr
+          110 -> skipPromStr
+          _ -> fail "invalid prom escape"
+      _ -> fail "unexpected byte in prom string"
+
+  goSamples :: Int -> MParser Int
+  goSamples !acc = do
+    skipWsComments
+    (promSample >>= \ !n -> goSamples (acc + n)) <|> pure acc
+
+  promSample :: MParser Int
+  promSample = do
+    skipIdent
+    skipWsComments
+    !nLabels <- (single 123 *> parseLabels) <|> pure 0
+    skipWsComments
+    skipNum
+    skipWsComments
+    _ <- optional skipNum
+    pure $! nLabels + 1
+
+  parseLabels :: MParser Int
+  parseLabels = do
+    skipWsComments
+    (single 125 *> pure 0) <|> (skipLabelPair *> goMore 1)
+   where
+    goMore !n = do
+      skipWsComments
+      (single 44 *> skipWsComments *> skipLabelPair *> goMore (n + 1))
+        <|> (single 125 *> pure n)
+
+  skipLabelPair :: MParser ()
+  skipLabelPair = skipIdent *> skipWsComments *> single 61 *> skipWsComments *> single 34 *> skipPromStr

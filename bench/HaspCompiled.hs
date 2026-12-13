@@ -13,6 +13,9 @@ module HaspCompiled (
   csvFused,
   arithFused,
   pgnFused,
+  httpFused,
+  tomlFused,
+  promFused,
 
   -- * Unfused staged parsers (ablation baseline)
   dyckUnfused,
@@ -22,6 +25,9 @@ module HaspCompiled (
   csvUnfused,
   arithUnfused,
   pgnUnfused,
+  httpUnfused,
+  tomlUnfused,
+  promUnfused,
 
   -- * Compile-time IR & DFA state-count metrics (flap Table 1)
   BenchCompileStat (..),
@@ -61,6 +67,15 @@ arithFused = $$(compileParser arithLexer arithGrammar)
 pgnFused :: ByteString -> Either ParseError PgnTally
 pgnFused = $$(compileParser pgnLexer pgnGrammar)
 
+httpFused :: ByteString -> Either ParseError Int
+httpFused = $$(compileParser httpLexer httpGrammar)
+
+tomlFused :: ByteString -> Either ParseError Int
+tomlFused = $$(compileParser tomlLexer tomlGrammar)
+
+promFused :: ByteString -> Either ParseError Int
+promFused = $$(compileParser promLexer promGrammar)
+
 dyckUnfused :: ByteString -> Either ParseError Int
 dyckUnfused = $$(compileUnfused dyckLexer dyckGrammar)
 
@@ -81,6 +96,15 @@ arithUnfused = $$(compileUnfused arithLexer arithGrammar)
 
 pgnUnfused :: ByteString -> Either ParseError PgnTally
 pgnUnfused = $$(compileUnfused pgnLexer pgnGrammar)
+
+httpUnfused :: ByteString -> Either ParseError Int
+httpUnfused = $$(compileUnfused httpLexer httpGrammar)
+
+tomlUnfused :: ByteString -> Either ParseError Int
+tomlUnfused = $$(compileUnfused tomlLexer tomlGrammar)
+
+promUnfused :: ByteString -> Either ParseError Int
+promUnfused = $$(compileUnfused promLexer promGrammar)
 
 data BenchCompileStat = BenchCompileStat
   { bcsName :: !String
@@ -111,6 +135,9 @@ benchCompileStats =
             , measure "csv" csvLexer csvGrammar
             , measure "arith" arithLexer arithGrammar
             , measure "pgn" pgnLexer pgnGrammar
+            , measure "http" httpLexer httpGrammar
+            , measure "toml" tomlLexer tomlGrammar
+            , measure "prom" promLexer promGrammar
             ]
         let mkRow (nm, nts, loops, prods, sts) =
               [||BenchCompileStat $$(liftTyped nm) $$(liftTyped nts) $$(liftTyped loops) $$(liftTyped prods) $$(liftTyped sts)||]

@@ -152,6 +152,7 @@ benchmark bench
     Baselines.Megaparsec
     Baselines.Parsec
     Bench.CsvGen
+    Bench.RealWorldGen
     Bench.Verify
     Grammars
     HaspCompiled

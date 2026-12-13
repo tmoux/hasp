@@ -12,6 +12,9 @@ module Baselines.Flatparse (
   csvFlatparse,
   arithFlatparse,
   pgnFlatparse,
+  httpFlatparse,
+  tomlFlatparse,
+  promFlatparse,
 ) where
 
 import Data.ByteString (ByteString)
@@ -596,3 +599,305 @@ pgnFlatparse = runFP (goGames 0 0 0 0)
                goMoves w b d u
            |]
      )
+
+-- ---------------------------------------------------------------------------
+-- 8. HTTP/1.1
+-- ---------------------------------------------------------------------------
+
+httpFlatparse :: ByteString -> Either String Int
+httpFlatparse = runFP (goReqs 0)
+ where
+  isAlpha c = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+  isHdrChar c = isAlpha c || (c >= '0' && c <= '9') || c == '-'
+
+  skipTarget = withOption (skipSatisfy (\c -> c /= ' ' && c /= '\r' && c /= '\n')) (\_ -> skipTarget) (pure ())
+  skipHdrRest = withOption (skipSatisfyAscii isHdrChar) (\_ -> skipHdrRest) (pure ())
+  skipOws = withOption (skipSatisfyAscii (\c -> c == ' ' || c == '\t')) (\_ -> skipOws) (pure ())
+  skipVal = withOption (skipSatisfy (\c -> c /= '\r' && c /= '\n')) (\_ -> skipVal) (pure ())
+
+  goReqs :: Int -> Parser String Int
+  goReqs !acc =
+    withOption
+      httpReq
+      (\ !n -> goReqs (acc + n))
+      (pure acc)
+
+  httpReq :: Parser String Int
+  httpReq = do
+    $( switch
+         [|
+           case _ of
+             "GET " -> pure ()
+             "POST " -> pure ()
+             "PUT " -> pure ()
+             "DELETE " -> pure ()
+             "PATCH " -> pure ()
+             "HEAD " -> pure ()
+             "OPTIONS " -> pure ()
+           |]
+     )
+    $(string "/")
+    skipTarget
+    $(string " ")
+    $( switch
+         [|
+           case _ of
+             "HTTP/1.1\r\n" -> pure ()
+             "HTTP/1.0\r\n" -> pure ()
+           |]
+     )
+    goHeaders 0
+
+  goHeaders :: Int -> Parser String Int
+  goHeaders !n =
+    $( switch
+         [|
+           case _ of
+             "\r\n" -> pure n
+             _ -> do
+               skipSatisfyAscii isAlpha
+               skipHdrRest
+               $(string ":")
+               skipSatisfyAscii (\c -> c == ' ' || c == '\t')
+               skipOws
+               skipVal
+               $(string "\r\n")
+               goHeaders (n + 1)
+           |]
+     )
+
+-- ---------------------------------------------------------------------------
+-- 9. TOML-subset
+-- ---------------------------------------------------------------------------
+
+tomlFlatparse :: ByteString -> Either String Int
+tomlFlatparse = runFP (goItems 0)
+ where
+  isWs c = c == ' ' || c == '\t' || c == '\r' || c == '\n'
+  isDigit c = c >= '0' && c <= '9'
+  isIdentStart c = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+  isIdentRest c = isIdentStart c || isDigit c || c == '-'
+
+  skipWsComments :: Parser String ()
+  skipWsComments =
+    withOption
+      (skipSatisfyAscii isWs)
+      (\_ -> skipWsComments)
+      ( withOption
+          $(string "#")
+          (\_ -> skipLine *> skipWsComments)
+          (pure ())
+      )
+
+  skipLine = withOption (skipSatisfy (\c -> c /= '\r' && c /= '\n')) (\_ -> skipLine) (pure ())
+  skipDigits = withOption (skipSatisfyAscii isDigit) (\_ -> skipDigits) (pure ())
+  skipIdentRest = withOption (skipSatisfyAscii isIdentRest) (\_ -> skipIdentRest) (pure ())
+  skipIdent = skipSatisfyAscii isIdentStart *> skipIdentRest
+
+  goItems :: Int -> Parser String Int
+  goItems !acc = do
+    skipWsComments
+    $( switch
+         [|
+           case _ of
+             "[" -> skipSection *> goItems acc
+             _ ->
+               withOption
+                 (skipIdent *> skipWsComments *> $(string "=") *> tomlVal)
+                 (\_ -> goItems (acc + 1))
+                 (pure acc)
+           |]
+     )
+
+  skipSection :: Parser String ()
+  skipSection = do
+    skipWsComments
+    skipIdent
+    goDot
+   where
+    goDot = do
+      skipWsComments
+      $( switch
+           [|
+             case _ of
+               "." -> skipWsComments *> skipIdent *> goDot
+               "]" -> pure ()
+             |]
+       )
+
+  tomlVal :: Parser String ()
+  tomlVal = do
+    skipWsComments
+    $( switch
+         [|
+           case _ of
+             "\"" -> skipTomlStr
+             "[" -> skipArr
+             "true" -> pure ()
+             "false" -> pure ()
+             "-" -> skipSatisfyAscii isDigit *> skipDigits
+             _ -> skipSatisfyAscii isDigit *> skipDigits
+           |]
+     )
+
+  skipArr :: Parser String ()
+  skipArr = do
+    skipWsComments
+    $( switch
+         [|
+           case _ of
+             "]" -> pure ()
+             _ -> tomlVal *> goRest
+           |]
+     )
+   where
+    goRest = do
+      skipWsComments
+      $( switch
+           [|
+             case _ of
+               "," -> tomlVal *> goRest
+               "]" -> pure ()
+             |]
+       )
+
+  skipTomlStr :: Parser String ()
+  skipTomlStr =
+    $( switch
+         [|
+           case _ of
+             "\"" -> pure ()
+             "\\" ->
+               $( switch
+                    [|
+                      case _ of
+                        "\"" -> skipTomlStr
+                        "\\" -> skipTomlStr
+                        "b" -> skipTomlStr
+                        "f" -> skipTomlStr
+                        "n" -> skipTomlStr
+                        "r" -> skipTomlStr
+                        "t" -> skipTomlStr
+                      |]
+                )
+             _ -> skipSatisfy (\c -> c /= '\r' && c /= '\n') *> skipTomlStr
+           |]
+     )
+
+-- ---------------------------------------------------------------------------
+-- 10. Prometheus Exposition Format
+-- ---------------------------------------------------------------------------
+
+promFlatparse :: ByteString -> Either String Int
+promFlatparse = runFP (goSamples 0)
+ where
+  isWs c = c == ' ' || c == '\t' || c == '\r' || c == '\n'
+  isDigit c = c >= '0' && c <= '9'
+  isIdentStart c = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == ':'
+  isIdentRest c = isIdentStart c || isDigit c
+
+  skipWsComments :: Parser String ()
+  skipWsComments =
+    withOption
+      (skipSatisfyAscii isWs)
+      (\_ -> skipWsComments)
+      ( withOption
+          $(string "#")
+          (\_ -> skipLine *> skipWsComments)
+          (pure ())
+      )
+
+  skipLine = withOption (skipSatisfy (\c -> c /= '\r' && c /= '\n')) (\_ -> skipLine) (pure ())
+  skipDigits = withOption (skipSatisfyAscii isDigit) (\_ -> skipDigits) (pure ())
+  skipIdentRest = withOption (skipSatisfyAscii isIdentRest) (\_ -> skipIdentRest) (pure ())
+  skipIdent = skipSatisfyAscii isIdentStart *> skipIdentRest
+
+  skipNum :: Parser String ()
+  skipNum = do
+    withOption $(string "-") (\_ -> pure ()) (pure ())
+    skipSatisfyAscii isDigit
+    skipDigits
+    withOption $(string ".") (\_ -> skipSatisfyAscii isDigit *> skipDigits) (pure ())
+    withOption
+      (skipSatisfyAscii (\c -> c == 'e' || c == 'E'))
+      ( \_ -> do
+          withOption (skipSatisfyAscii (\c -> c == '+' || c == '-')) (\_ -> pure ()) (pure ())
+          skipSatisfyAscii isDigit
+          skipDigits
+      )
+      (pure ())
+
+  skipPromStr :: Parser String ()
+  skipPromStr =
+    $( switch
+         [|
+           case _ of
+             "\"" -> pure ()
+             "\\" ->
+               $( switch
+                    [|
+                      case _ of
+                        "\"" -> skipPromStr
+                        "\\" -> skipPromStr
+                        "n" -> skipPromStr
+                      |]
+                )
+             _ -> skipSatisfy (/= '\n') *> skipPromStr
+           |]
+     )
+
+  goSamples :: Int -> Parser String Int
+  goSamples !acc = do
+    skipWsComments
+    withOption
+      promSample
+      (\ !n -> goSamples (acc + n))
+      (pure acc)
+
+  promSample :: Parser String Int
+  promSample = do
+    skipIdent
+    skipWsComments
+    !nLabels <-
+      $( switch
+           [|
+             case _ of
+               "{" -> parseLabels
+               _ -> pure 0
+             |]
+       )
+    skipWsComments
+    skipNum
+    skipWsComments
+    withOption skipNum (\_ -> pure ()) (pure ())
+    pure $! nLabels + 1
+
+  parseLabels :: Parser String Int
+  parseLabels = do
+    skipWsComments
+    $( switch
+         [|
+           case _ of
+             "}" -> pure 0
+             _ -> skipLabelPair *> goMore 1
+           |]
+     )
+   where
+    goMore !n = do
+      skipWsComments
+      $( switch
+           [|
+             case _ of
+               "," -> skipWsComments *> skipLabelPair *> goMore (n + 1)
+               "}" -> pure n
+             |]
+       )
+
+  skipLabelPair :: Parser String ()
+  skipLabelPair = do
+    skipIdent
+    skipWsComments
+    $(string "=")
+    skipWsComments
+    $(string "\"")
+    skipPromStr

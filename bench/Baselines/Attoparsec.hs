@@ -9,6 +9,9 @@ module Baselines.Attoparsec (
   csvAttoparsec,
   arithAttoparsec,
   pgnAttoparsec,
+  httpAttoparsec,
+  tomlAttoparsec,
+  promAttoparsec,
 ) where
 
 import Control.Applicative ((<|>))
@@ -484,3 +487,239 @@ pgnAttoparsec = runAP (goGames 0 0 0 0)
           Just c | isAlpha c -> skipSym
           _ -> pure ()
         goMoves w b d u
+
+-- ---------------------------------------------------------------------------
+-- 8. HTTP/1.1
+-- ---------------------------------------------------------------------------
+
+httpAttoparsec :: ByteString -> Either String Int
+httpAttoparsec = runAP (goReqs 0)
+ where
+  isAlpha w = (w >= 65 && w <= 90) || (w >= 97 && w <= 122)
+  isHdrChar w = isAlpha w || (w >= 48 && w <= 57) || w == 45
+
+  goReqs :: Int -> Parser Int
+  goReqs !acc = do
+    mw <- peekWord8
+    case mw of
+      Nothing -> pure acc
+      Just _ -> httpReq >>= \ !n -> goReqs (acc + n)
+
+  httpReq :: Parser Int
+  httpReq = do
+    _ <-
+      string "GET "
+        <|> string "POST "
+        <|> string "PUT "
+        <|> string "DELETE "
+        <|> string "PATCH "
+        <|> string "HEAD "
+        <|> string "OPTIONS "
+    _ <- word8 47
+    skipWhile (\w -> w /= 32 && w /= 13 && w /= 10)
+    _ <- word8 32
+    _ <- string "HTTP/1.1\r\n" <|> string "HTTP/1.0\r\n"
+    goHeaders 0
+
+  goHeaders :: Int -> Parser Int
+  goHeaders !n = do
+    mw <- peekWord8
+    case mw of
+      Just 13 -> string "\r\n" *> pure n
+      _ -> do
+        _ <- satisfy isAlpha
+        skipWhile isHdrChar
+        _ <- word8 58
+        _ <- satisfy (\w -> w == 32 || w == 9)
+        skipWhile (\w -> w == 32 || w == 9)
+        skipWhile (\w -> w /= 13 && w /= 10)
+        _ <- string "\r\n"
+        goHeaders (n + 1)
+
+-- ---------------------------------------------------------------------------
+-- 9. TOML-subset
+-- ---------------------------------------------------------------------------
+
+tomlAttoparsec :: ByteString -> Either String Int
+tomlAttoparsec = runAP (goItems 0)
+ where
+  isWs w = w == 32 || w == 9 || w == 13 || w == 10
+  isDigit w = w >= 48 && w <= 57
+  isIdentStart w = (w >= 65 && w <= 90) || (w >= 97 && w <= 122) || w == 95
+  isIdentRest w = isIdentStart w || isDigit w || w == 45
+
+  skipWsComments :: Parser ()
+  skipWsComments = do
+    skipWhile isWs
+    mw <- peekWord8
+    case mw of
+      Just 35 -> skipWhile (\w -> w /= 13 && w /= 10) *> skipWsComments
+      _ -> pure ()
+
+  skipIdent = satisfy isIdentStart *> skipWhile isIdentRest
+
+  goItems :: Int -> Parser Int
+  goItems !acc = do
+    skipWsComments
+    mw <- peekWord8
+    case mw of
+      Nothing -> pure acc
+      Just 91 -> anyWord8 *> skipSection *> goItems acc
+      _ -> skipIdent *> skipWsComments *> word8 61 *> tomlVal *> goItems (acc + 1)
+
+  skipSection :: Parser ()
+  skipSection = skipWsComments *> skipIdent *> goDot
+   where
+    goDot = do
+      skipWsComments
+      w <- anyWord8
+      case w of
+        46 -> skipWsComments *> skipIdent *> goDot
+        93 -> pure ()
+        _ -> fail "expected . or ]"
+
+  tomlVal :: Parser ()
+  tomlVal = do
+    skipWsComments
+    mw <- peekWord8
+    case mw of
+      Just 34 -> anyWord8 *> skipTomlStr
+      Just 91 -> anyWord8 *> skipArr
+      Just 116 -> string "true" *> pure ()
+      Just 102 -> string "false" *> pure ()
+      Just 45 -> anyWord8 *> satisfy isDigit *> skipWhile isDigit
+      _ -> satisfy isDigit *> skipWhile isDigit
+
+  skipArr :: Parser ()
+  skipArr = do
+    skipWsComments
+    mw <- peekWord8
+    case mw of
+      Just 93 -> anyWord8 *> pure ()
+      _ -> tomlVal *> goRest
+   where
+    goRest = do
+      skipWsComments
+      w <- anyWord8
+      case w of
+        44 -> tomlVal *> goRest
+        93 -> pure ()
+        _ -> fail "expected , or ]"
+
+  skipTomlStr :: Parser ()
+  skipTomlStr = do
+    skipWhile (\w -> w /= 34 && w /= 92 && w /= 13 && w /= 10)
+    w <- anyWord8
+    case w of
+      34 -> pure ()
+      92 -> do
+        e <- anyWord8
+        case e of
+          34 -> skipTomlStr
+          92 -> skipTomlStr
+          98 -> skipTomlStr
+          102 -> skipTomlStr
+          110 -> skipTomlStr
+          114 -> skipTomlStr
+          116 -> skipTomlStr
+          _ -> fail "invalid toml escape"
+      _ -> fail "unexpected byte in toml string"
+
+-- ---------------------------------------------------------------------------
+-- 10. Prometheus Exposition Format
+-- ---------------------------------------------------------------------------
+
+promAttoparsec :: ByteString -> Either String Int
+promAttoparsec = runAP (goSamples 0)
+ where
+  isWs w = w == 32 || w == 9 || w == 13 || w == 10
+  isDigit w = w >= 48 && w <= 57
+  isIdentStart w = (w >= 65 && w <= 90) || (w >= 97 && w <= 122) || w == 95 || w == 58
+  isIdentRest w = isIdentStart w || isDigit w
+
+  skipWsComments :: Parser ()
+  skipWsComments = do
+    skipWhile isWs
+    mw <- peekWord8
+    case mw of
+      Just 35 -> skipWhile (\w -> w /= 13 && w /= 10) *> skipWsComments
+      _ -> pure ()
+
+  skipIdent = satisfy isIdentStart *> skipWhile isIdentRest
+
+  skipNum :: Parser ()
+  skipNum = do
+    _ <- option () (() <$ word8 45)
+    _ <- satisfy isDigit
+    skipWhile isDigit
+    mw1 <- peekWord8
+    case mw1 of
+      Just 46 -> anyWord8 *> satisfy isDigit *> skipWhile isDigit
+      _ -> pure ()
+    mw2 <- peekWord8
+    case mw2 of
+      Just e | e == 101 || e == 69 -> do
+        _ <- anyWord8
+        _ <- option () (() <$ satisfy (\c -> c == 43 || c == 45))
+        _ <- satisfy isDigit
+        skipWhile isDigit
+      _ -> pure ()
+
+  skipPromStr :: Parser ()
+  skipPromStr = do
+    skipWhile (\w -> w /= 34 && w /= 92 && w /= 10)
+    w <- anyWord8
+    case w of
+      34 -> pure ()
+      92 -> do
+        e <- anyWord8
+        case e of
+          34 -> skipPromStr
+          92 -> skipPromStr
+          110 -> skipPromStr
+          _ -> fail "invalid prom escape"
+      _ -> fail "unexpected byte in prom string"
+
+  goSamples :: Int -> Parser Int
+  goSamples !acc = do
+    skipWsComments
+    mw <- peekWord8
+    case mw of
+      Nothing -> pure acc
+      Just _ -> promSample >>= \ !n -> goSamples (acc + n)
+
+  promSample :: Parser Int
+  promSample = do
+    skipIdent
+    skipWsComments
+    mw <- peekWord8
+    !nLabels <- case mw of
+      Just 123 -> anyWord8 *> parseLabels
+      _ -> pure 0
+    skipWsComments
+    skipNum
+    skipWsComments
+    mw2 <- peekWord8
+    case mw2 of
+      Just w | w == 45 || isDigit w -> skipNum
+      _ -> pure ()
+    pure $! nLabels + 1
+
+  parseLabels :: Parser Int
+  parseLabels = do
+    skipWsComments
+    mw <- peekWord8
+    case mw of
+      Just 125 -> anyWord8 *> pure 0
+      _ -> skipLabelPair *> goMore 1
+   where
+    goMore !n = do
+      skipWsComments
+      w <- anyWord8
+      case w of
+        44 -> skipWsComments *> skipLabelPair *> goMore (n + 1)
+        125 -> pure n
+        _ -> fail "expected , or }"
+
+  skipLabelPair :: Parser ()
+  skipLabelPair = skipIdent *> skipWsComments *> word8 61 *> skipWsComments *> word8 34 *> skipPromStr
