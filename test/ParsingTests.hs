@@ -17,7 +17,7 @@ import Test.Tasty
 import Test.Tasty.HUnit
 
 checkParser ::
-  (Stream s t, GEq t, Show s, Eq s, Show a, Eq a, GShow t, GCompare t) =>
+  (Stream s t, Show s, Eq s, Show a, Eq a, GShow t, GCompare t) =>
   Hoas t a -> -- parser
   s -> -- input
   a -> -- expected output

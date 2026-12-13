@@ -17,7 +17,7 @@ import Prelude hiding (null, seq)
 newtype Parser s a = P {unP :: s -> Maybe (a, s)}
   deriving (Functor)
 
-parse :: (Stream s t) => Parser s a -> s -> Maybe (a, s)
+parse :: Parser s a -> s -> Maybe (a, s)
 parse = unP
 
 instance Applicative (Parser s) where
@@ -67,7 +67,7 @@ alt t1 p1 t2 p2 =
                 | otherwise -> Nothing
     )
 
-toParser' :: (Stream s t, GEq t, GCompare t) => Grammar ctx t a (Tp (Some t)) -> HList (Parser s) ctx -> Parser s a
+toParser' :: (Stream s t, GCompare t) => Grammar ctx t a (Tp (Some t)) -> HList (Parser s) ctx -> Parser s a
 toParser' o@(gr, _) env = case gr of
   (Eps v) -> eps v
   (Seq g1 g2) -> seq p1 p2
@@ -86,5 +86,5 @@ toParser' o@(gr, _) env = case gr of
     p = toParser' o env
   (Var v) -> hlookup v env
 
-toParser :: (Stream s t, GEq t, GCompare t) => Grammar '[] t a (Tp (Some t)) -> Parser s a
+toParser :: (Stream s t, GCompare t) => Grammar '[] t a (Tp (Some t)) -> Parser s a
 toParser g = toParser' g HNil

@@ -15,7 +15,7 @@ import Hasp.Grammar
 import Hasp.Types
 import Text.Printf (printf)
 
-makeAllGuarded :: (Ord t) => HList (Const (Tp t)) ctx -> HList (Const (Tp t)) ctx
+makeAllGuarded :: HList (Const (Tp t)) ctx -> HList (Const (Tp t)) ctx
 makeAllGuarded = hmap (Bifunctor.first makeGuarded)
 
 type Err = String

@@ -13,7 +13,7 @@ data Tp t = Tp
   }
   deriving (Show, Eq)
 
-makeGuarded :: (Ord t) => Tp t -> Tp t
+makeGuarded :: Tp t -> Tp t
 makeGuarded t = t{guarded = True}
 
 -- Separability predicate: is L1 * L2 unambiguous?

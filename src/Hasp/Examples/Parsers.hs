@@ -63,7 +63,7 @@ hAddsR = chainr1 (C <$> digit) ((:+:) <$ char '+')
 hAddsL :: Hoas CharTag E
 hAddsL = chainl1 (C <$> digit) ((:+:) <$ char '+')
 
-makeParser :: (Stream s t, GEq t, GShow t, GCompare t) => Hoas t a -> Parser s a
+makeParser :: (Stream s t, GShow t, GCompare t) => Hoas t a -> Parser s a
 makeParser p = case runExcept $ toParser <$> typecheck (toTerm p) of
   Left err -> error err
   Right parser -> parser

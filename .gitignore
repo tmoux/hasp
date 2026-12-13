@@ -24,4 +24,8 @@ cabal.project.local~
 .tasty-rerun-log
 .ghci
 *.html
+.direnv/
+result
+result-*
+
 

@@ -11,5 +11,5 @@ instance Stream (LexStream s (Token t)) t where
   uncons (Lex f s) =
     f s >>= \(t, s') -> Just (t, Lex f s')
 
-makeLexStream :: (Stream s t0) => Parser s (Some (Token t)) -> s -> LexStream s (Token t)
+makeLexStream :: Parser s (Some (Token t)) -> s -> LexStream s (Token t)
 makeLexStream p = Lex (parse p)
