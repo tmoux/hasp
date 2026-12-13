@@ -14,8 +14,6 @@ jobs:
         with:
           ghc-version: "9.12.2"
           cabal-version: "3.14"
-      - name: Install alex and happy
-        run: cabal install alex happy --install-method=copy --overwrite-policy=always
       - name: Update Hackage index
         run: cabal update
       - name: Build all targets (lib, exe, test, bench)
