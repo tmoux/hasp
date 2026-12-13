@@ -5,6 +5,8 @@ module Hasp.Lexer (
   Lexer (..),
   StagedLexer,
   UnstagedLexer,
+  EnumLexer,
+  UnstagedEnumLexer,
   CanonicalLexer (..),
   LexerError (..),
   prettyLexerError,
@@ -16,6 +18,7 @@ module Hasp.Lexer (
   (==>),
   skip,
   emit,
+  emitEnum,
   emitConstA,
   emitConst,
   emitConstU,
@@ -38,7 +41,7 @@ import Hasp.Action (StagedAct, stagedConst, stagedFn)
 import Hasp.Error (ErrorItem (..), ParseError, makeParseError)
 import Hasp.Regex (Regex (..), deriv, nullable, rAlt, rAlts, rAnd, rBot, rNot)
 import Hasp.Stream (Token (..))
-import Hasp.Token (Some, mkSome)
+import Hasp.Token (Some, UnitTok (..), mkSome)
 import Language.Haskell.TH (Code, Q)
 
 {- | Action executed when a lexer rule matches a token slice.
@@ -85,6 +88,12 @@ type StagedLexer s tok = Lexer StagedAct s tok
 
 type UnstagedLexer s tok = Lexer (->) s tok
 
+-- | Staged lexer whose tokens are a plain Haskell enum/ADT (no GADT required).
+type EnumLexer s t = StagedLexer s (UnitTok t)
+
+-- | Unstaged lexer whose tokens are a plain Haskell enum/ADT (no GADT required).
+type UnstagedEnumLexer s t = UnstagedLexer s (UnitTok t)
+
 {- | Canonicalized lexer (@flap@ §4):
   * Every rule regex is non-nullable.
   * 'canonSkip' and all rules in 'canonTokenRules' are pairwise disjoint on the left.
@@ -126,6 +135,10 @@ skip = LexSkip
 
 emit :: tok () -> LexAction arr s tok
 emit = LexEmitUnit
+
+-- | Emit a plain (non-GADT) unit-valued token in a lexer rule.
+emitEnum :: t -> LexAction arr s (UnitTok t)
+emitEnum = LexEmitUnit . UnitTok
 
 emitConstA :: tok a -> arr () a -> LexAction arr s tok
 emitConstA = LexEmitConst

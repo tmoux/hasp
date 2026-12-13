@@ -6,7 +6,7 @@ module StagedGrammars where
 import Data.ByteString (ByteString)
 import Data.Text (Text)
 import Hasp
-import Hasp.Lexer (StagedLexer, emit, emitConst, emitInt, emitSlice, lexer, skip)
+import Hasp.Lexer (StagedLexer, emit, emitConst, emitEnum, emitInt, emitSlice, lexer, skip)
 import qualified Hasp.Lexer as L
 import qualified Hasp.Regex as R
 import Prelude hiding (seq)
@@ -230,3 +230,27 @@ unicodeGrammar =
 
 -- Dummy mention of Text so callers can instantiate s ~ Text easily
 type TextSexpAST = SexpAST Text
+
+-- ---------------------------------------------------------------------------
+-- 7. Plain Enum token grammar (zero GADT / zero deriveToken boilerplate!)
+-- ---------------------------------------------------------------------------
+
+data PlainBracketTok = PBOpen | PBClose | PBComma | PBItem
+  deriving (Eq, Ord, Enum, Bounded, Show)
+
+plainBracketLexer :: EnumLexer s PlainBracketTok
+plainBracketLexer =
+  lexer
+    [ R.plus R.space L.==> skip
+    , R.char '[' L.==> emitEnum PBOpen
+    , R.char ']' L.==> emitEnum PBClose
+    , R.char ',' L.==> emitEnum PBComma
+    , R.plus R.alphaNum L.==> emitEnum PBItem
+    ]
+
+plainBracketGrammar :: EnumGrammar PlainBracketTok Int
+plainBracketGrammar =
+  between
+    (enumTok PBOpen)
+    (enumTok PBClose)
+    (sepByFoldL [||(+)||] [||0||] (enumTok PBItem $>> [||1||]) (enumTok PBComma))

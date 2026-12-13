@@ -6,7 +6,7 @@ module Grammars where
 import Control.DeepSeq (NFData (..))
 import Data.ByteString (ByteString)
 import Hasp
-import Hasp.Lexer (StagedLexer, emit, emitInt, emitSlice, lexer, skip)
+import Hasp.Lexer (StagedLexer, emit, emitEnum, emitInt, emitSlice, lexer, skip)
 import qualified Hasp.Lexer as L
 import qualified Hasp.Regex as R
 import Prelude hiding (seq)
@@ -15,82 +15,74 @@ import Prelude hiding (seq)
 -- 1. Dyck (balanced parentheses pair counter)
 -- ---------------------------------------------------------------------------
 
-data DyckTok a where
-  DLP :: DyckTok ()
-  DRP :: DyckTok ()
+data DyckTok = DLP | DRP
+  deriving (Eq, Ord, Enum, Bounded, Show)
 
-$(deriveToken ''DyckTok)
-
-dyckLexer :: StagedLexer ByteString DyckTok
+dyckLexer :: EnumLexer ByteString DyckTok
 dyckLexer =
   lexer
-    [ R.char '(' L.==> emit DLP
-    , R.char ')' L.==> emit DRP
+    [ R.char '(' L.==> emitEnum DLP
+    , R.char ')' L.==> emitEnum DRP
     ]
 
-dyckGrammar :: StagedGrammar DyckTok Int
+dyckGrammar :: EnumGrammar DyckTok Int
 dyckGrammar = fix $ \p ->
   epsL 0
-    <|> ([||\x y -> x + y + 1||] <$$> between (tok DLP) (tok DRP) p <@@> p)
+    <|> ([||\x y -> x + y + 1||] <$$> between (enumTok DLP) (enumTok DRP) p <@@> p)
 
 -- ---------------------------------------------------------------------------
 -- 2. S-Expressions (atom counter, matching flap §6)
 -- ---------------------------------------------------------------------------
 
-data SexpTok a where
-  SexpLP :: SexpTok ()
-  SexpRP :: SexpTok ()
-  SexpAtom :: SexpTok ()
+data SexpTok = SexpLP | SexpRP | SexpAtom
+  deriving (Eq, Ord, Enum, Bounded, Show)
 
-$(deriveToken ''SexpTok)
-
-sexpLexer :: StagedLexer ByteString SexpTok
+sexpLexer :: EnumLexer ByteString SexpTok
 sexpLexer =
   lexer
     [ R.plus R.space L.==> skip
-    , R.char '(' L.==> emit SexpLP
-    , R.char ')' L.==> emit SexpRP
-    , R.alpha <> R.star R.alphaNum L.==> emit SexpAtom
+    , R.char '(' L.==> emitEnum SexpLP
+    , R.char ')' L.==> emitEnum SexpRP
+    , R.alpha <> R.star R.alphaNum L.==> emitEnum SexpAtom
     ]
 
-sexpGrammar :: StagedGrammar SexpTok Int
+sexpGrammar :: EnumGrammar SexpTok Int
 sexpGrammar = fix $ \p ->
-  between (tok SexpLP) (tok SexpRP) (manyFoldL [||(+)||] [||0||] p)
-    <|> (tok SexpAtom $>> [||1||])
+  between (enumTok SexpLP) (enumTok SexpRP) (manyFoldL [||(+)||] [||0||] p)
+    <|> (enumTok SexpAtom $>> [||1||])
 
 -- ---------------------------------------------------------------------------
 -- 3. JSON (object counter on stream of JSON messages, matching flap §6)
 -- ---------------------------------------------------------------------------
 
-data JsonTok a where
-  JLBrace :: JsonTok ()
-  JRBrace :: JsonTok ()
-  JLBracket :: JsonTok ()
-  JRBracket :: JsonTok ()
-  JColon :: JsonTok ()
-  JComma :: JsonTok ()
-  JBool :: JsonTok ()
-  JNull :: JsonTok ()
-  JNum :: JsonTok ()
-  JStr :: JsonTok ()
+data JsonTok
+  = JLBrace
+  | JRBrace
+  | JLBracket
+  | JRBracket
+  | JColon
+  | JComma
+  | JBool
+  | JNull
+  | JNum
+  | JStr
+  deriving (Eq, Ord, Enum, Bounded, Show)
 
-$(deriveToken ''JsonTok)
-
-jsonLexer :: StagedLexer ByteString JsonTok
+jsonLexer :: EnumLexer ByteString JsonTok
 jsonLexer =
   lexer
     [ R.plus (R.oneOf " \t\n\r") L.==> skip
-    , R.char '{' L.==> emit JLBrace
-    , R.char '}' L.==> emit JRBrace
-    , R.char '[' L.==> emit JLBracket
-    , R.char ']' L.==> emit JRBracket
-    , R.char ':' L.==> emit JColon
-    , R.char ',' L.==> emit JComma
-    , R.string "true" L.==> emit JBool
-    , R.string "false" L.==> emit JBool
-    , R.string "null" L.==> emit JNull
-    , jsonNum L.==> emit JNum
-    , jsonStr L.==> emit JStr
+    , R.char '{' L.==> emitEnum JLBrace
+    , R.char '}' L.==> emitEnum JRBrace
+    , R.char '[' L.==> emitEnum JLBracket
+    , R.char ']' L.==> emitEnum JRBracket
+    , R.char ':' L.==> emitEnum JColon
+    , R.char ',' L.==> emitEnum JComma
+    , R.string "true" L.==> emitEnum JBool
+    , R.string "false" L.==> emitEnum JBool
+    , R.string "null" L.==> emitEnum JNull
+    , jsonNum L.==> emitEnum JNum
+    , jsonStr L.==> emitEnum JStr
     ]
  where
   jsonNum =
@@ -106,20 +98,20 @@ jsonLexer =
         )
       <> R.char '"'
 
-jsonGrammar :: StagedGrammar JsonTok Int
+jsonGrammar :: EnumGrammar JsonTok Int
 jsonGrammar = manyFoldL [||(+)||] [||0||] jsonVal
  where
   jsonVal = fix $ \val ->
-    let kv = tok JStr *>> tok JColon *>> val
-        obj = [||(+ 1)||] <$$> between (tok JLBrace) (tok JRBrace) (sepByFoldL [||(+)||] [||0||] kv (tok JComma))
-        arr = between (tok JLBracket) (tok JRBracket) (sepByFoldL [||(+)||] [||0||] val (tok JComma))
+    let kv = enumTok JStr *>> enumTok JColon *>> val
+        obj = [||(+ 1)||] <$$> between (enumTok JLBrace) (enumTok JRBrace) (sepByFoldL [||(+)||] [||0||] kv (enumTok JComma))
+        arr = between (enumTok JLBracket) (enumTok JRBracket) (sepByFoldL [||(+)||] [||0||] val (enumTok JComma))
      in choice
           [ obj
           , arr
-          , tok JStr $>> [||0||]
-          , tok JNum $>> [||0||]
-          , tok JBool $>> [||0||]
-          , tok JNull $>> [||0||]
+          , enumTok JStr $>> [||0||]
+          , enumTok JNum $>> [||0||]
+          , enumTok JBool $>> [||0||]
+          , enumTok JNull $>> [||0||]
           ]
 
 -- ---------------------------------------------------------------------------
@@ -155,29 +147,25 @@ ppmGrammar =
 -- 5. CSV (RFC 4180 with escaped "" quotes and mandatory CRLF, flap §6)
 -- ---------------------------------------------------------------------------
 
-data CsvTok a where
-  CsvComma :: CsvTok ()
-  CsvCRLF :: CsvTok ()
-  CsvField :: CsvTok ()
-
-$(deriveToken ''CsvTok)
+data CsvTok = CsvComma | CsvCRLF | CsvField
+  deriving (Eq, Ord, Enum, Bounded, Show)
 
 data CsvAcc = CsvAcc !Int !Int !Bool
   deriving (Show, Eq)
 
-csvLexer :: StagedLexer ByteString CsvTok
+csvLexer :: EnumLexer ByteString CsvTok
 csvLexer =
   lexer
-    [ R.string "\r\n" L.==> emit CsvCRLF
-    , R.char ',' L.==> emit CsvComma
-    , quotedField L.==> emit CsvField
-    , plainField L.==> emit CsvField
+    [ R.string "\r\n" L.==> emitEnum CsvCRLF
+    , R.char ',' L.==> emitEnum CsvComma
+    , quotedField L.==> emitEnum CsvField
+    , plainField L.==> emitEnum CsvField
     ]
  where
   quotedField = R.char '"' <> R.star (R.noneOf "\"" R.<|> R.string "\"\"") <> R.char '"'
   plainField = R.plus (R.noneOf ",\"\r\n")
 
-csvGrammar :: StagedGrammar CsvTok Int
+csvGrammar :: EnumGrammar CsvTok Int
 csvGrammar =
   [||\(CsvAcc rows _ ok) -> if ok then rows else -1||]
     <$$> manyFoldL
@@ -191,8 +179,8 @@ csvGrammar =
       csvRow
  where
   csvRow =
-    ([||(+ 1)||] <$$> (tok CsvField *>> countMany (tok CsvComma *>> tok CsvField)))
-      <<* tok CsvCRLF
+    ([||(+ 1)||] <$$> (enumTok CsvField *>> countMany (enumTok CsvComma *>> enumTok CsvField)))
+      <<* enumTok CsvCRLF
 
 -- ---------------------------------------------------------------------------
 -- 6. Arith / IntExp (arithmetic, comparison, let-binding, if-branching, flap §6)
@@ -278,18 +266,17 @@ arithGrammar =
 -- 7. PGN (Portable Game Notation chess corpus: result tally, flap §6)
 -- ---------------------------------------------------------------------------
 
-data PgnTok a where
-  PgnLBrack :: PgnTok ()
-  PgnRBrack :: PgnTok ()
-  PgnStr :: PgnTok ()
-  PgnMoveNum :: PgnTok ()
-  PgnSym :: PgnTok ()
-  PgnWhite :: PgnTok ()
-  PgnBlack :: PgnTok ()
-  PgnDraw :: PgnTok ()
-  PgnStar :: PgnTok ()
-
-$(deriveToken ''PgnTok)
+data PgnTok
+  = PgnLBrack
+  | PgnRBrack
+  | PgnStr
+  | PgnMoveNum
+  | PgnSym
+  | PgnWhite
+  | PgnBlack
+  | PgnDraw
+  | PgnStar
+  deriving (Eq, Ord, Enum, Bounded, Show)
 
 data PgnTally = PgnTally !Int !Int !Int !Int
   deriving (Show, Eq)
@@ -301,34 +288,34 @@ addPgn :: PgnTally -> PgnTally -> PgnTally
 addPgn (PgnTally w1 b1 d1 u1) (PgnTally w2 b2 d2 u2) =
   PgnTally (w1 + w2) (b1 + b2) (d1 + d2) (u1 + u2)
 
-pgnLexer :: StagedLexer ByteString PgnTok
+pgnLexer :: EnumLexer ByteString PgnTok
 pgnLexer =
   lexer
     [ R.plus (R.oneOf " \t\r\n") L.==> skip
-    , R.char '[' L.==> emit PgnLBrack
-    , R.char ']' L.==> emit PgnRBrack
-    , pgnStr L.==> emit PgnStr
-    , R.string "1-0" L.==> emit PgnWhite
-    , R.string "0-1" L.==> emit PgnBlack
-    , R.string "1/2-1/2" L.==> emit PgnDraw
-    , R.char '*' L.==> emit PgnStar
-    , R.plus R.digit <> R.char '.' L.==> emit PgnMoveNum
-    , R.alpha <> R.star (R.alphaNum R.<|> R.oneOf "-+#=!?") L.==> emit PgnSym
+    , R.char '[' L.==> emitEnum PgnLBrack
+    , R.char ']' L.==> emitEnum PgnRBrack
+    , pgnStr L.==> emitEnum PgnStr
+    , R.string "1-0" L.==> emitEnum PgnWhite
+    , R.string "0-1" L.==> emitEnum PgnBlack
+    , R.string "1/2-1/2" L.==> emitEnum PgnDraw
+    , R.char '*' L.==> emitEnum PgnStar
+    , R.plus R.digit <> R.char '.' L.==> emitEnum PgnMoveNum
+    , R.alpha <> R.star (R.alphaNum R.<|> R.oneOf "-+#=!?") L.==> emitEnum PgnSym
     ]
  where
   pgnStr = R.char '"' <> R.star (R.noneOf "\"\\" R.<|> (R.char '\\' <> R.anyByte)) <> R.char '"'
 
-pgnGrammar :: StagedGrammar PgnTok PgnTally
+pgnGrammar :: EnumGrammar PgnTok PgnTally
 pgnGrammar = manyFoldL [||addPgn||] [||PgnTally 0 0 0 0||] pgnGame
  where
-  pgnTag = tok PgnLBrack *>> tok PgnSym *>> tok PgnStr *>> tok PgnRBrack
-  pgnMove = tok PgnMoveNum *>> tok PgnSym *>> option (tok PgnSym)
+  pgnTag = enumTok PgnLBrack *>> enumTok PgnSym *>> enumTok PgnStr *>> enumTok PgnRBrack
+  pgnMove = enumTok PgnMoveNum *>> enumTok PgnSym *>> option (enumTok PgnSym)
   pgnResult =
     choice
-      [ tok PgnWhite $>> [||PgnTally 1 0 0 0||]
-      , tok PgnBlack $>> [||PgnTally 0 1 0 0||]
-      , tok PgnDraw $>> [||PgnTally 0 0 1 0||]
-      , tok PgnStar $>> [||PgnTally 0 0 0 1||]
+      [ enumTok PgnWhite $>> [||PgnTally 1 0 0 0||]
+      , enumTok PgnBlack $>> [||PgnTally 0 1 0 0||]
+      , enumTok PgnDraw $>> [||PgnTally 0 0 1 0||]
+      , enumTok PgnStar $>> [||PgnTally 0 0 0 1||]
       ]
   movesThenResult = fix $ \m -> (pgnMove *>> m) <|> pgnResult
   pgnGame = skipSome pgnTag *>> movesThenResult
@@ -337,21 +324,20 @@ pgnGrammar = manyFoldL [||addPgn||] [||PgnTally 0 0 0 0||] pgnGame
 -- 8. HTTP/1.1 (pipelined requests & headers, RFC 9112)
 -- ---------------------------------------------------------------------------
 
-data HttpTok a where
-  HttpCRLF :: HttpTok ()
-  HttpVersion :: HttpTok ()
-  HttpMethod :: HttpTok ()
-  HttpTarget :: HttpTok ()
-  HttpHeaderName :: HttpTok ()
-  HttpHeaderVal :: HttpTok ()
+data HttpTok
+  = HttpCRLF
+  | HttpVersion
+  | HttpMethod
+  | HttpTarget
+  | HttpHeaderName
+  | HttpHeaderVal
+  deriving (Eq, Ord, Enum, Bounded, Show)
 
-$(deriveToken ''HttpTok)
-
-httpLexer :: StagedLexer ByteString HttpTok
+httpLexer :: EnumLexer ByteString HttpTok
 httpLexer =
   lexer
-    [ R.string "\r\n" L.==> emit HttpCRLF
-    , R.string "HTTP/1." <> R.oneOf "01" <> R.string "\r\n" L.==> emit HttpVersion
+    [ R.string "\r\n" L.==> emitEnum HttpCRLF
+    , R.string "HTTP/1." <> R.oneOf "01" <> R.string "\r\n" L.==> emitEnum HttpVersion
     , ( R.string "GET"
           R.<|> R.string "POST"
           R.<|> R.string "PUT"
@@ -361,51 +347,50 @@ httpLexer =
           R.<|> R.string "OPTIONS"
       )
         <> R.char ' '
-        L.==> emit HttpMethod
-    , R.char '/' <> R.star (R.noneOf " \r\n") <> R.char ' ' L.==> emit HttpTarget
-    , R.alpha <> R.star (R.alphaNum R.<|> R.char '-') <> R.char ':' L.==> emit HttpHeaderName
-    , R.plus (R.oneOf " \t") <> R.star (R.noneOf "\r\n") <> R.string "\r\n" L.==> emit HttpHeaderVal
+        L.==> emitEnum HttpMethod
+    , R.char '/' <> R.star (R.noneOf " \r\n") <> R.char ' ' L.==> emitEnum HttpTarget
+    , R.alpha <> R.star (R.alphaNum R.<|> R.char '-') <> R.char ':' L.==> emitEnum HttpHeaderName
+    , R.plus (R.oneOf " \t") <> R.star (R.noneOf "\r\n") <> R.string "\r\n" L.==> emitEnum HttpHeaderVal
     ]
 
 -- | Counts total headers across a stream of pipelined HTTP/1.1 requests.
-httpGrammar :: StagedGrammar HttpTok Int
+httpGrammar :: EnumGrammar HttpTok Int
 httpGrammar = manyFoldL [||(+)||] [||0||] httpReq
  where
-  httpHeader = tok HttpHeaderName *>> tok HttpHeaderVal
+  httpHeader = enumTok HttpHeaderName *>> enumTok HttpHeaderVal
   httpReq =
-    (tok HttpMethod *>> tok HttpTarget *>> tok HttpVersion *>> countMany httpHeader)
-      <<* tok HttpCRLF
+    (enumTok HttpMethod *>> enumTok HttpTarget *>> enumTok HttpVersion *>> countMany httpHeader)
+      <<* enumTok HttpCRLF
 
 -- ---------------------------------------------------------------------------
 -- 9. TOML-subset configuration (sections, comments, typed values, nested arrays)
 -- ---------------------------------------------------------------------------
 
-data TomlTok a where
-  TomlLBrack :: TomlTok ()
-  TomlRBrack :: TomlTok ()
-  TomlEq :: TomlTok ()
-  TomlComma :: TomlTok ()
-  TomlDot :: TomlTok ()
-  TomlBool :: TomlTok ()
-  TomlInt :: TomlTok ()
-  TomlStr :: TomlTok ()
-  TomlIdent :: TomlTok ()
+data TomlTok
+  = TomlLBrack
+  | TomlRBrack
+  | TomlEq
+  | TomlComma
+  | TomlDot
+  | TomlBool
+  | TomlInt
+  | TomlStr
+  | TomlIdent
+  deriving (Eq, Ord, Enum, Bounded, Show)
 
-$(deriveToken ''TomlTok)
-
-tomlLexer :: StagedLexer ByteString TomlTok
+tomlLexer :: EnumLexer ByteString TomlTok
 tomlLexer =
   lexer
     [ (R.plus (R.oneOf " \t\r\n") R.<|> (R.char '#' <> R.star (R.noneOf "\r\n"))) L.==> skip
-    , R.char '[' L.==> emit TomlLBrack
-    , R.char ']' L.==> emit TomlRBrack
-    , R.char '=' L.==> emit TomlEq
-    , R.char ',' L.==> emit TomlComma
-    , R.char '.' L.==> emit TomlDot
-    , (R.string "true" R.<|> R.string "false") L.==> emit TomlBool
-    , R.opt (R.char '-') <> R.plus R.digit L.==> emit TomlInt
-    , tomlStr L.==> emit TomlStr
-    , (R.alpha R.<|> R.char '_') <> R.star (R.alphaNum R.<|> R.oneOf "_-") L.==> emit TomlIdent
+    , R.char '[' L.==> emitEnum TomlLBrack
+    , R.char ']' L.==> emitEnum TomlRBrack
+    , R.char '=' L.==> emitEnum TomlEq
+    , R.char ',' L.==> emitEnum TomlComma
+    , R.char '.' L.==> emitEnum TomlDot
+    , (R.string "true" R.<|> R.string "false") L.==> emitEnum TomlBool
+    , R.opt (R.char '-') <> R.plus R.digit L.==> emitEnum TomlInt
+    , tomlStr L.==> emitEnum TomlStr
+    , (R.alpha R.<|> R.char '_') <> R.star (R.alphaNum R.<|> R.oneOf "_-") L.==> emitEnum TomlIdent
     ]
  where
   tomlStr =
@@ -414,47 +399,46 @@ tomlLexer =
       <> R.char '"'
 
 -- | Counts total key-value entries across all sections.
-tomlGrammar :: StagedGrammar TomlTok Int
+tomlGrammar :: EnumGrammar TomlTok Int
 tomlGrammar = manyFoldL [||(+)||] [||0||] (tomlSection <|> tomlKV)
  where
   tomlSection =
-    between (tok TomlLBrack) (tok TomlRBrack) (tok TomlIdent *>> skipMany (tok TomlDot *>> tok TomlIdent))
+    between (enumTok TomlLBrack) (enumTok TomlRBrack) (enumTok TomlIdent *>> skipMany (enumTok TomlDot *>> enumTok TomlIdent))
       $>> [||0||]
   tomlVal = fix $ \v ->
     choice
-      [ tok TomlStr
-      , tok TomlInt
-      , tok TomlBool
-      , between (tok TomlLBrack) (tok TomlRBrack) (sepByFoldL [||\() () -> ()||] [||()||] v (tok TomlComma))
+      [ enumTok TomlStr
+      , enumTok TomlInt
+      , enumTok TomlBool
+      , between (enumTok TomlLBrack) (enumTok TomlRBrack) (sepByFoldL [||\() () -> ()||] [||()||] v (enumTok TomlComma))
       ]
-  tomlKV = (tok TomlIdent *>> tok TomlEq *>> tomlVal) $>> [||1||]
+  tomlKV = (enumTok TomlIdent *>> enumTok TomlEq *>> tomlVal) $>> [||1||]
 
 -- ---------------------------------------------------------------------------
 -- 10. Prometheus text exposition format (observability metrics & labels)
 -- ---------------------------------------------------------------------------
 
-data PromTok a where
-  PromLBrace :: PromTok ()
-  PromRBrace :: PromTok ()
-  PromEq :: PromTok ()
-  PromComma :: PromTok ()
-  PromNum :: PromTok ()
-  PromStr :: PromTok ()
-  PromIdent :: PromTok ()
+data PromTok
+  = PromLBrace
+  | PromRBrace
+  | PromEq
+  | PromComma
+  | PromNum
+  | PromStr
+  | PromIdent
+  deriving (Eq, Ord, Enum, Bounded, Show)
 
-$(deriveToken ''PromTok)
-
-promLexer :: StagedLexer ByteString PromTok
+promLexer :: EnumLexer ByteString PromTok
 promLexer =
   lexer
     [ (R.plus (R.oneOf " \t\r\n") R.<|> (R.char '#' <> R.star (R.noneOf "\r\n"))) L.==> skip
-    , R.char '{' L.==> emit PromLBrace
-    , R.char '}' L.==> emit PromRBrace
-    , R.char '=' L.==> emit PromEq
-    , R.char ',' L.==> emit PromComma
-    , promNum L.==> emit PromNum
-    , promStr L.==> emit PromStr
-    , (R.alpha R.<|> R.oneOf "_:") <> R.star (R.alphaNum R.<|> R.oneOf "_:") L.==> emit PromIdent
+    , R.char '{' L.==> emitEnum PromLBrace
+    , R.char '}' L.==> emitEnum PromRBrace
+    , R.char '=' L.==> emitEnum PromEq
+    , R.char ',' L.==> emitEnum PromComma
+    , promNum L.==> emitEnum PromNum
+    , promStr L.==> emitEnum PromStr
+    , (R.alpha R.<|> R.oneOf "_:") <> R.star (R.alphaNum R.<|> R.oneOf "_:") L.==> emitEnum PromIdent
     ]
  where
   promNum =
@@ -468,13 +452,13 @@ promLexer =
       <> R.char '"'
 
 -- | Counts total samples + labels across a Prometheus exposition payload.
-promGrammar :: StagedGrammar PromTok Int
+promGrammar :: EnumGrammar PromTok Int
 promGrammar = manyFoldL [||(+)||] [||0||] promSample
  where
-  labelPair = (tok PromIdent *>> tok PromEq *>> tok PromStr) $>> [||1||]
+  labelPair = (enumTok PromIdent *>> enumTok PromEq *>> enumTok PromStr) $>> [||1||]
   labelSet =
-    between (tok PromLBrace) (tok PromRBrace) (sepByFoldL [||(+)||] [||0||] labelPair (tok PromComma))
+    between (enumTok PromLBrace) (enumTok PromRBrace) (sepByFoldL [||(+)||] [||0||] labelPair (enumTok PromComma))
   optLabels = labelSet <|> epsL 0
   promSample =
-    ([||(+ 1)||] <$$> (tok PromIdent *>> optLabels))
-      <<* (tok PromNum *>> option (tok PromNum))
+    ([||(+ 1)||] <$$> (enumTok PromIdent *>> optLabels))
+      <<* (enumTok PromNum *>> option (enumTok PromNum))

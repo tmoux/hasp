@@ -84,6 +84,12 @@ parseUnicodeBS = $$(compileParser unicodeLexer unicodeGrammar)
 parseUnicodeText :: Text -> Either ParseError (Text, Text)
 parseUnicodeText = $$(compileParser unicodeLexer unicodeGrammar)
 
+parsePlainBracketBS :: ByteString -> Either ParseError Int
+parsePlainBracketBS = $$(compileParser plainBracketLexer plainBracketGrammar)
+
+parsePlainBracketText :: Text -> Either ParseError Int
+parsePlainBracketText = $$(compileParser plainBracketLexer plainBracketGrammar)
+
 -- ---------------------------------------------------------------------------
 -- GHC Core inspection checks (proving complete token & regex erasure!)
 -- ---------------------------------------------------------------------------
@@ -105,6 +111,9 @@ inspectSexpNoDGNF = $(inspectTest ('parseSexpCountBS `hasNoType` ''DGNF))
 
 inspectJsonNoToken :: Result
 inspectJsonNoToken = $(inspectTest ('parseJsonFused `hasNoType` ''Token))
+
+inspectPlainEnumNoUnitTok :: Result
+inspectPlainEnumNoUnitTok = $(inspectTest ('parsePlainBracketBS `hasNoType` ''UnitTok))
 
 assertInspection :: String -> Result -> Assertion
 assertInspection name = \case
@@ -271,6 +280,16 @@ unitTests =
             bs = TE.encodeUtf8 txt
         parseUnicodeText txt @?= Right ("αβ", "γδ")
         parseUnicodeBS bs @?= Right (TE.encodeUtf8 "αβ", TE.encodeUtf8 "γδ")
+    , testCase "Plain Enum tokens work without GADT/deriveToken boilerplate and erase UnitTok" $ do
+        parsePlainBracketBS "[a, b1, c2]" @?= Right 3
+        parsePlainBracketBS "[]" @?= Right 0
+        parsePlainBracketText "[foo, bar]" @?= Right 2
+        case parsePlainBracketBS "[a, b" of
+          Left err -> do
+            assertBool
+              ("expected PBClose in error, got: " <> show (errExpected err))
+              (S.member (TokenItem "PBClose") (errExpected err))
+          Right v -> assertFailure ("expected error, got: " <> show v)
     , testCase "compileParser rejects invalid grammar at compile time" $ do
         $$(expectSpliceError (compileParserWith byteStringBackend dyckLexer (tok DLP <|> tok DLP))) @?= True
     , testCase "GHC Core inspection proves zero Token/Regex/DGNF types in fused parsers" $ do
@@ -280,6 +299,7 @@ unitTests =
         assertInspection "parseSexpCountBS hasNoType Regex" inspectSexpNoRegex
         assertInspection "parseSexpCountBS hasNoType DGNF" inspectSexpNoDGNF
         assertInspection "parseJsonFused hasNoType Token" inspectJsonNoToken
+        assertInspection "parsePlainBracketBS hasNoType UnitTok" inspectPlainEnumNoUnitTok
     ]
 
 test_staged :: TestTree

@@ -7,10 +7,13 @@ regular expressions, and @Hasp.Lexer@ for defining prioritized lexers.
 module Hasp (
   -- * Staged Grammar DSL
   StagedGrammar,
+  EnumGrammar,
+  EnumLexer,
   Hoas,
   eps,
   epsL,
   tok,
+  enumTok,
   bot,
   seq,
   (>>>),
@@ -57,7 +60,8 @@ module Hasp (
   chainl1,
   chainlC,
 
-  -- * Token GADT Derivation
+  -- * Token Tags (Plain Enum & GADT Derivation)
+  UnitTok (..),
   deriveToken,
   GShow (..),
   GEq (..),
@@ -97,6 +101,7 @@ import Hasp.Backend
 import Hasp.Combinators
 import Hasp.Error
 import Hasp.Hoas
+import Hasp.Lexer (EnumLexer)
 import Hasp.TH
 import Hasp.Token
 import Hasp.Typecheck (TypeError (..), prettyTypeError)

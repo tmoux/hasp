@@ -9,11 +9,14 @@ module Hasp.Hoas (
   Hoas (..),
   StagedGrammar,
   UnstagedGrammar,
+  EnumGrammar,
+  UnstagedEnumGrammar,
   toTerm,
 
   -- * Polymorphic core primitives (work for both staged and unstaged)
   epsA,
   tok,
+  enumTok,
   bot,
   seq,
   (>>>),
@@ -63,6 +66,7 @@ import Hasp.Action (
  )
 import Hasp.Ctx (Ctx (..), Index (..), tshift)
 import Hasp.Grammar (Grammar, Grammar' (..), RecBinds (..))
+import Hasp.Token (UnitTok (..))
 import Language.Haskell.TH (Code, Q)
 import Language.Haskell.TH.Syntax (Lift (liftTyped))
 import Prelude hiding (any, map, seq)
@@ -74,6 +78,12 @@ newtype Hoas arr t a = H {unH :: forall ctx. Ctx ctx -> Grammar ctx arr t a ()}
 type StagedGrammar t a = Hoas StagedAct t a
 
 type UnstagedGrammar t a = Hoas (->) t a
+
+-- | Staged grammar over a plain Haskell enum/ADT token type (no GADT required).
+type EnumGrammar t a = StagedGrammar (UnitTok t) a
+
+-- | Unstaged grammar over a plain Haskell enum/ADT token type (no GADT required).
+type UnstagedEnumGrammar t a = UnstagedGrammar (UnitTok t) a
 
 -- | Unstaged grammars ('arr = (->)') enjoy standard 'Functor', 'Applicative',
 -- and 'Alternative' instances.
@@ -100,6 +110,10 @@ epsA a = mkG $ \_ -> Eps a
 
 tok :: t a -> Hoas arr t a
 tok c = mkG $ \_ -> Tok c
+
+-- | Match a plain (non-GADT) unit-valued token tag.
+enumTok :: t -> Hoas arr (UnitTok t) ()
+enumTok = tok . UnitTok
 
 bot :: Hoas arr t a
 bot = mkG $ \_ -> Bot
