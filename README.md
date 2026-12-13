@@ -193,6 +193,12 @@ nix develop
 # Build everything (library, executable, tests, benchmarks)
 cabal build all
 
+# Run interactive playground showcase / CLI / GHCi REPL
+cabal run hasp
+cabal run hasp -- arith "1 + 2 * (3 + 4)"
+cabal run hasp -- arith                  # interactive prompt
+cabal repl exe:hasp                      # GHCi with parseTest, inspectGrammar, showGenerated
+
 # Run all unit, QuickCheck property, compile-time TH failure, and GHC Core inspection tests
 cabal test
 
