@@ -46,8 +46,12 @@ library
   import:          common-options
   hs-source-dirs:  src
   exposed-modules:
+    Hasp
     Hasp.Action
+    Hasp.Backend
     Hasp.Char
+    Hasp.Codegen.Fused
+    Hasp.Codegen.Unfused
     Hasp.Combinators
     Hasp.Ctx
     Hasp.DGNF
@@ -63,6 +67,7 @@ library
     Hasp.Parser
     Hasp.Regex
     Hasp.Regex.ByteSet
+    Hasp.Runtime
     Hasp.Stream
     Hasp.TH
     Hasp.Token
@@ -102,6 +107,8 @@ test-suite test
     PropertyTests
     RegexLexerTests
     Sexp
+    StagedGrammars
+    StagedTests
     THHelpers
     TypingTests
   ghc-options:    -threaded -rtsopts -with-rtsopts=-N
@@ -111,6 +118,7 @@ test-suite test
     , containers
     , dependent-sum-template
     , hasp
+    , inspection-testing
     , mtl
     , QuickCheck
     , some
