@@ -11,7 +11,8 @@ It implements the typed grammar calculus and lexer–parser fusion compiler from
 
 - **Static unambiguity & linear-time guarantees**: Grammars are typechecked in the `asp`/`flap` type system (guardedness, `First`/`FLast` apartness and separability) at compile time—invalid, ambiguous, or left-recursive grammars fail to compile with structured diagnostics.
 - **Brzozowski-derivative lexing & lexer–parser fusion**: Regular expressions over 256-bit `ByteSet`s (with UTF-8 scalar/range compilation and ACI normalization) are canonicalized into pairwise-disjoint longest-match rules and fused with the Deterministic Greibach Normal Form (DGNF) grammar. Intermediate tokens are **completely erased** (verified via `inspection-testing` GHC Core proofs).
-- **Zero-allocation Template Haskell staging**: Uses typed `Code Q` over flat unboxed `ParseRes# a = (# Int#, Int#, a #)` return tuples (enabling GHC CPR unboxing), 64-bit SWAR stop-byte self-loop scanning (`scanUntil{1..4}`), static 256-byte `.rodata` membership LUTs + single-instruction ASCII case-folding (`isAsciiAlpha#`), unaligned multi-byte literal prefix matching (`2..8` bytes), shared pure-skip DFA states, single-pass unsigned integer scanning (`scanUInt`), dead-payload elimination, and $O(1)$-stack tail loops (`manyFoldL`, `sepByFoldL`, `chainl1`).
+- **Zero-allocation Template Haskell staging**: Uses typed `Code Q` with Stage-0 return representation specialization (`RetKind`: 2-register `(# Int#, Int# #)` for `()`/value-discarded NTs and 3-register `(# Int#, Int#, Int# #)` for `Int`/`Bool`—zero heap boxing across recursive calls), a generic compile-time `ByteSetPred` synthesizer (power-of-two `OR`-range folding, 64-bit register bitmasks, static 256-byte `.rodata` LUTs), portable runtime-dispatched AVX2/SSE2 hybrid `scanUntil{1..4}` and exact 16-byte `vpshufb` ASCII nibble-LUT scanners, inline accumulator-free skip loops, unaligned multi-byte literal prefix matching (`2..8` bytes), 3-digit unrolled `scanUInt`, dead-payload elimination, and $O(1)$-stack tail loops (`manyFoldL`, `sepByFoldL`, `chainl1`).
+- **Low-boilerplate plain `Enum` tokens**: When tokens carry no typed payload, define a plain `Enum` ADT (`deriving (Eq, Ord, Enum, Bounded, Show)`) and use `EnumLexer`, `EnumGrammar`, `emitEnum`, and `enumTok`—no GADT or `$(deriveToken ...)` required (`UnitTok` is erased completely at compile time).
 - **Generic zero-copy input backends**: Stage-1 `HasInputBackend` compiles specialized zero-copy parsers for strict `ByteString` (`Addr#`), `Text` (`text >= 2.0` UTF-8 `ByteArray#`), `ShortByteString` (`ByteArray#`), and `String`.
 - **Cold-path structured error diagnostics**: `ParseError` computes UTF-8-aware line/column positions, expected token/label sets (`<?>`), and `megaparsec`-style caret snippets strictly on the cold error path with zero hot-path overhead.
 
@@ -66,6 +67,27 @@ arithGrammar = fix $ \expr ->
 ```
 
 Both applicative (`<$$>` / `<@@>`) and monoidal (`>>>` / `==>`) semantic-action styles are supported, along with mutual recursion (`fix2`, `fix3`), internal sharing (`share`), and $O(1)$-stack folds (`manyFoldL`, `sepByFoldL`, `countMany`, `skipMany`, `chainl1`).
+
+For grammars whose tokens carry unit payloads (no typed token values), you can skip GADTs and `$(deriveToken ...)` entirely with a plain Haskell `Enum` ADT:
+
+```haskell
+data BracketTok = BOpen | BClose | BComma | BItem
+  deriving (Eq, Ord, Enum, Bounded, Show)
+
+bracketLexer :: EnumLexer ByteString BracketTok
+bracketLexer = L.lexer
+  [ R.plus R.space     L.==> L.skip
+  , R.char '['         L.==> L.emitEnum BOpen
+  , R.char ']'         L.==> L.emitEnum BClose
+  , R.char ','         L.==> L.emitEnum BComma
+  , R.plus R.alphaNum  L.==> L.emitEnum BItem
+  ]
+
+bracketGrammar :: EnumGrammar BracketTok Int
+bracketGrammar =
+  between (enumTok BOpen) (enumTok BClose)
+    (sepByFoldL [||(+)||] [||0||] (enumTok BItem $>> [||1||]) (enumTok BComma))
+```
 
 ### 2. Splice & Run the Compiled Parser (Stage 2 Module)
 
@@ -142,7 +164,7 @@ HOAS Grammar (StagedGrammar)        Surface Lexer (StagedLexer)
                          │
                          ▼
       Typed Template Haskell Codegen (Hasp.Codegen.Fused)
-      [flat unboxed ParseRes#, 64-bit SWAR scanUntil, .rodata LUT, fast-lit, scanUInt]
+      [RetKind unboxed returns, ByteSetPred, SWAR+AVX2 scanUntil & vpshufb LUT, inline skips, fast-lit, scanUInt]
 ```
 
 ## Benchmarks
@@ -153,31 +175,31 @@ Measured on a dedicated AWS EC2 `c7i.xlarge` instance (Intel Xeon Platinum 8488C
 
 | Benchmark | Input | `hasp-fused` | `hasp-unfused` | `flatparse` | `attoparsec` | `megaparsec` | `parsec` | `alex+happy` |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **http** | 439 KB | **188.9 μs** (2,326 MB/s) | 884 μs (4.7×) | 404 μs (2.1×) | 893 μs | 985 μs | — | — |
-| **json** | 78 KB | **52.2 μs** (1,494 MB/s) | 121 μs (2.3×) | 103 μs (2.0×) | 429 μs | 193 μs | 2,490 μs | 2,179 μs |
-| **csv** | 624 KB | **468.8 μs** (1,331 MB/s) | 3,847 μs (8.2×) | 620 μs (1.3×) | 2,576 μs | 1,279 μs | 22,002 μs | — |
-| **prom** | 394 KB | **326.7 μs** (1,206 MB/s) | 2,337 μs (7.2×) | 548 μs (1.7×) | 2,545 μs | 1,610 μs | — | — |
-| **toml** | 268 KB | **327.3 μs** (818 MB/s) | 2,149 μs (6.6×) | 479 μs (1.5×) | 1,960 μs | 3,455 μs | — | — |
-| **ppm** | 269 KB | **442.6 μs** (607 MB/s) | 7,532 μs (17.0×) | 677 μs (1.5×) | 3,418 μs | 3,197 μs | 19,520 μs | — |
-| **pgn** | 256 KB | **522.5 μs** (490 MB/s) | 2,947 μs (5.6×) | 1,310 μs (2.5×) | 3,423 μs | 15,851 μs | — | — |
-| **sexp** | 262 KB | **1,020 μs** (257 MB/s) | 2,991 μs (2.9×) | 2,404 μs (2.4×) | 3,527 μs | 3,015 μs | 13,928 μs | 13,106 μs |
-| **dyck** | 30 KB | **156.7 μs** (193 MB/s) | 1,529 μs (9.8×) | 179 μs (1.1×) | 649 μs | 350 μs | 2,268 μs | — |
-| **arith** | 262 KB | **1,861 μs** (141 MB/s) | 10,787 μs (5.8×) | 2,645 μs (1.4×) | 10,493 μs | 9,702 μs | — | — |
+| **http** | 439 KB | **132.9 μs** (3,306 MB/s) | 884 μs (6.7×) | 404 μs (3.0×) | 893 μs | 985 μs | — | — |
+| **prom** | 394 KB | **236.9 μs** (1,664 MB/s) | 2,337 μs (9.9×) | 548 μs (2.3×) | 2,545 μs | 1,610 μs | — | — |
+| **json** | 78 KB | **49.3 μs** (1,581 MB/s) | 121 μs (2.5×) | 103 μs (2.1×) | 429 μs | 193 μs | 2,490 μs | 2,179 μs |
+| **csv** | 624 KB | **431.5 μs** (1,446 MB/s) | 3,847 μs (8.9×) | 620 μs (1.4×) | 2,576 μs | 1,279 μs | 22,002 μs | — |
+| **toml** | 268 KB | **264.3 μs** (1,013 MB/s) | 2,149 μs (8.1×) | 479 μs (1.8×) | 1,960 μs | 3,455 μs | — | — |
+| **pgn** | 256 KB | **368.2 μs** (695 MB/s) | 2,947 μs (8.0×) | 1,310 μs (3.6×) | 3,423 μs | 15,851 μs | — | — |
+| **ppm** | 269 KB | **427.3 μs** (629 MB/s) | 7,532 μs (17.6×) | 677 μs (1.6×) | 3,418 μs | 3,197 μs | 19,520 μs | — |
+| **sexp** | 262 KB | **550.0 μs** (477 MB/s) | 2,991 μs (5.4×) | 2,404 μs (4.4×) | 3,527 μs | 3,015 μs | 13,928 μs | 13,106 μs |
+| **dyck** | 30 KB | **131.0 μs** (231 MB/s) | 1,529 μs (11.7×) | 179 μs (1.4×) | 649 μs | 350 μs | 2,268 μs | — |
+| **arith** | 262 KB | **1,680 μs** (156 MB/s) | 10,787 μs (6.4×) | 2,645 μs (1.6×) | 10,493 μs | 9,702 μs | — | — |
 
-`hasp-fused` outperforms `flatparse` on **all 10 of 10 benchmarks** (1.14× to 2.51× faster) and beats `hasp-unfused` by **2.3× to 17.0×**.
+`hasp-fused` outperforms `flatparse` on **all 10 of 10 benchmarks** (1.37× to 4.37× faster) and beats `hasp-unfused` by **2.5× to 17.6×**, with **32–104 bytes** total heap allocation on 8 of 10 grammars (`dyck`, `sexp`, `json`, `prom`, `pgn`, `ppm`, `toml`).
 
 ### Cross-Language Comparison (Same `c7i.xlarge` Host & Corpora)
 
 | Benchmark | `hasp-fused` (Haskell) | `ocaml-flap` (MetaOCaml) | Rust SoTA | C / C++ SoTA |
 |---|---:|---:|---:|---:|
-| **http** (439 KB) | **2,326 MB/s** (189 μs) | — | `httparse` SIMD: 2,763 MB/s (159 μs) | `c-memchr`: 3,604 MB/s (122 μs) |
-| **json** (78 KB) | **1,494 MB/s** (52.2 μs) | 786 MB/s (99.3 μs) | `serde_json`: 942 MB/s (82.8 μs) | `simdjson`: 1,582 MB/s (49.3 μs); `yyjson`: 682 MB/s |
-| **csv** (624 KB) | **1,331 MB/s** (469 μs) | 493 MB/s (1,267 μs) | `rust-csv`: 871 MB/s; `paguroidea`: 491 MB/s | `c-memchr`: 1,521 MB/s (410 μs) |
-| **ppm** (269 KB) | **607 MB/s** (443 μs, 104 B alloc) | 81 MB/s (3,335 μs) | `winnow`: 539 MB/s (499 μs) | `c-scalar`: 803 MB/s (335 μs) |
-| **pgn** (256 KB) | **490 MB/s** (523 μs, 55 B alloc) | 190 MB/s (1,351 μs) | — | — |
-| **sexp** (262 KB) | **257 MB/s** (1,020 μs) | 135 MB/s (1,944 μs) | `winnow`: 338 MB/s (775 μs) | `c-scalar`: 266 MB/s (984 μs) |
-| **dyck** (30 KB) | **193 MB/s** (157 μs) | — | `winnow`: 232 MB/s (131 μs) | `c-scalar`: 449 MB/s (67.4 μs) |
-| **arith** (262 KB) | **141 MB/s** (1,861 μs) | 66 MB/s (3,950 μs) | — | — |
+| **http** (439 KB) | **3,306 MB/s** (132.9 μs, 480 B alloc) | — | `httparse` SIMD: 2,763 MB/s (159 μs) | `c-memchr`: 3,604 MB/s (122 μs) |
+| **json** (78 KB) | **1,581 MB/s** (49.3 μs, 32 B alloc) | 786 MB/s (99.3 μs) | `serde_json`: 942 MB/s (82.8 μs) | `simdjson`: 1,582 MB/s (49.3 μs); `yyjson`: 682 MB/s |
+| **csv** (624 KB) | **1,446 MB/s** (431.5 μs) | 493 MB/s (1,267 μs) | `rust-csv`: 871 MB/s; `paguroidea`: 491 MB/s | `c-memchr`: 1,521 MB/s (410 μs) |
+| **pgn** (256 KB) | **695 MB/s** (368.2 μs, 57 B alloc) | 190 MB/s (1,351 μs) | — | — |
+| **ppm** (269 KB) | **629 MB/s** (427.3 μs, 90 B alloc) | 81 MB/s (3,335 μs) | `winnow`: 539 MB/s (499 μs) | `c-scalar`: 803 MB/s (335 μs) |
+| **sexp** (262 KB) | **477 MB/s** (550.0 μs, 32 B alloc) | 135 MB/s (1,944 μs) | `winnow`: 338 MB/s (775 μs) | `c-scalar`: 266 MB/s (984 μs) |
+| **dyck** (30 KB) | **231 MB/s** (131.0 μs, 32 B alloc) | — | `winnow`: 232 MB/s (131 μs) | `c-scalar`: 449 MB/s (67.4 μs) |
+| **arith** (262 KB) | **156 MB/s** (1,680 μs) | 66 MB/s (3,950 μs) | — | — |
 
 ### Linear $O(n)$ Scaling (`hasp-fused`, `c7i.xlarge`)
 
@@ -192,15 +214,15 @@ Measured on a dedicated AWS EC2 `c7i.xlarge` instance (Intel Xeon Platinum 8488C
 | Grammar | DGNF NTs | Loops | Fused Prods | Generated DFA States |
 |---|---:|---:|---:|---:|
 | `dyck` | 4 | 0 | 7 | 4 |
-| `sexp` | 3 | 1 | 13 | 8 |
-| `ppm` | 5 | 1 | 14 | 9 |
+| `sexp` | 3 | 1 | 13 | 7 |
+| `ppm` | 5 | 1 | 14 | 7 |
 | `csv` | 4 | 2 | 13 | 18 |
-| `pgn` | 8 | 2 | 32 | 28 |
-| `prom` | 9 | 2 | 28 | 33 |
-| `toml` | 10 | 3 | 43 | 83 |
+| `pgn` | 8 | 2 | 32 | 27 |
+| `prom` | 9 | 2 | 28 | 31 |
+| `toml` | 10 | 3 | 43 | 81 |
 | `http` | 6 | 2 | 12 | 86 |
-| `json` | 9 | 3 | 60 | 110 |
-| `arith` | 16 | 3 | 76 | 191 |
+| `json` | 9 | 3 | 60 | 109 |
+| `arith` | 16 | 3 | 76 | 190 |
 
 ## Development
 

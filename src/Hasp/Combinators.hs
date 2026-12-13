@@ -23,7 +23,7 @@ module Hasp.Combinators (
   chainl,
 ) where
 
-import Hasp.Action (Action (..), stagedConst)
+import Hasp.Action (Action (..), stagedConstRaw)
 import Hasp.Hoas
 import Language.Haskell.TH (Code, Q)
 import Prelude hiding (seq)
@@ -91,7 +91,7 @@ chainrA :: (Action arr) => Hoas arr t a -> Hoas arr t (a -> a -> a) -> arr () a 
 chainrA a op def = chainr1 a op <|> epsA def
 
 chainrC :: StagedGrammar t a -> StagedGrammar t (a -> a -> a) -> Code Q a -> StagedGrammar t a
-chainrC a op def = chainrA a op (stagedConst def)
+chainrC a op def = chainrA a op (stagedConstRaw def)
 
 chainr :: UnstagedGrammar t a -> UnstagedGrammar t (a -> a -> a) -> a -> UnstagedGrammar t a
 chainr a op def = chainrA a op (const def)
@@ -104,7 +104,7 @@ chainlA :: (Action arr) => Hoas arr t a -> Hoas arr t (a -> a -> a) -> arr () a 
 chainlA a op def = chainl1 a op <|> epsA def
 
 chainlC :: StagedGrammar t a -> StagedGrammar t (a -> a -> a) -> Code Q a -> StagedGrammar t a
-chainlC a op def = chainlA a op (stagedConst def)
+chainlC a op def = chainlA a op (stagedConstRaw def)
 
 chainl :: UnstagedGrammar t a -> UnstagedGrammar t (a -> a -> a) -> a -> UnstagedGrammar t a
 chainl a op def = chainlA a op (const def)

@@ -1,14 +1,20 @@
 {-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE CPP #-}
+{-# LANGUAGE ForeignFunctionInterface #-}
 {-# LANGUAGE MagicHash #-}
 {-# LANGUAGE UnboxedSums #-}
 {-# LANGUAGE UnboxedTuples #-}
+{-# LANGUAGE UnliftedFFITypes #-}
 
 #include "MachDeps.h"
 
 module Hasp.Runtime (
-  -- * Unboxed parser result type
+  -- * Unboxed parser result types
   ParseRes#,
+  ParseResUnit#,
+  ParseResInt#,
+  boolToTag#,
+  tagToBool#,
   failDummy,
 
   -- * ByteString buffer primitives
@@ -21,6 +27,7 @@ module Hasp.Runtime (
   scanUntil2Addr#,
   scanUntil3Addr#,
   scanUntil4Addr#,
+  scanWhileAsciiLutAddr#,
   matchLit2Addr#,
   matchLit3Addr#,
   matchLit4Addr#,
@@ -59,7 +66,8 @@ module Hasp.Runtime (
 
   -- * Unboxed comparison helpers
   inRange#,
-  isAsciiAlpha#,
+  inOrRange#,
+  inBitmask64#,
   lutLookup#,
   eqInt#,
   geInt#,
@@ -92,6 +100,7 @@ import GHC.Exts (
   and#,
   andI#,
   ctz#,
+  dataToTag#,
   eqWord#,
   indexWord16OffAddr#,
   indexWord32OffAddr#,
@@ -103,12 +112,14 @@ import GHC.Exts (
   indexWordOffAddr#,
   int2Word#,
   leWord#,
+  ltWord#,
   minusWord#,
   not#,
   or#,
   plusAddr#,
   runRW#,
   sizeofByteArray#,
+  tagToEnum#,
   timesWord#,
   touch#,
   uncheckedShiftRL#,
@@ -120,6 +131,7 @@ import GHC.Exts (
   (*#),
   (+#),
   (-#),
+  (<#),
   (<=#),
   (==#),
   (>=#),
@@ -139,6 +151,20 @@ import Hasp.Error (ErrorItem (..), ParseError, makeParseError)
 -- @0#@ as the success tag compiles to a single @test/jz@ check.
 type ParseRes# a = (# Int#, Int#, a #)
 
+-- | 2-register unboxed result for unit / value-discarded parser states.
+type ParseResUnit# = (# Int#, Int# #)
+
+-- | 3-register unboxed result for 'Int' / 'Bool' parser states (zero heap boxing).
+type ParseResInt# = (# Int#, Int#, Int# #)
+
+{-# INLINE boolToTag# #-}
+boolToTag# :: Bool -> Int#
+boolToTag# !b = dataToTag# b
+
+{-# INLINE tagToBool# #-}
+tagToBool# :: Int# -> Bool
+tagToBool# x# = tagToEnum# x#
+
 -- | Diverging placeholder stored in the value slot of a failed 'ParseRes#'.
 -- Never evaluated on failure paths; kept NOINLINE to avoid code-size bloat.
 {-# NOINLINE failDummy #-}
@@ -154,10 +180,21 @@ inRange# :: Int# -> Int# -> Int# -> Int#
 inRange# b# lo# hi# =
   leWord# (minusWord# (int2Word# b#) (int2Word# lo#)) (int2Word# (hi# -# lo#))
 
-{-# INLINE isAsciiAlpha# #-}
-isAsciiAlpha# :: Int# -> Int#
-isAsciiAlpha# b# =
-  leWord# (minusWord# (or# (int2Word# b#) 32##) 97##) 25##
+-- | Generic OR-folded range check: @(b .|. mask) `inRange` [lo', hi']@.
+-- Subsumes @[A-Za-z]@, @[A-Fa-f]@, @[eE]@, and any power-of-two bit-masked range.
+{-# INLINE inOrRange# #-}
+inOrRange# :: Int# -> Int# -> Int# -> Int# -> Int#
+inOrRange# b# mask# lo'# hi'# =
+  leWord# (minusWord# (or# (int2Word# b#) (int2Word# mask#)) (int2Word# lo'#)) (int2Word# (hi'# -# lo'#))
+
+-- | Single-register 64-bit bitmask membership test for sets spanning @< 64@ bytes.
+{-# INLINE inBitmask64# #-}
+inBitmask64# :: Int# -> Int# -> Word# -> Int#
+inBitmask64# b# base# mask# =
+  let !d# = b# -# base#
+   in case ltWord# (int2Word# d#) 64## of
+        1# -> word2Int# (and# (uncheckedShiftRL# mask# d#) 1##)
+        _ -> 0#
 
 {-# INLINE lutLookup# #-}
 lutLookup# :: Addr# -> Int# -> Int#
@@ -222,7 +259,24 @@ parseIntAddr addr# start# end#
 
 {-# INLINE scanUIntAddr# #-}
 scanUIntAddr# :: Addr# -> Int# -> Int# -> Int# -> (# Int#, Int# #)
-scanUIntAddr# addr# acc0# i0# end# = go acc0# i0#
+scanUIntAddr# addr# acc0# i0# end# =
+  case i0# +# 2# <# end# of
+    1# ->
+      let !d1# = readByteAddr# addr# i0# -# 48#
+       in case leWord# (int2Word# d1#) 9## of
+            1# ->
+              let !acc1# = (acc0# *# 10#) +# d1#
+                  !d2# = readByteAddr# addr# (i0# +# 1#) -# 48#
+               in case leWord# (int2Word# d2#) 9## of
+                    1# ->
+                      let !acc2# = (acc1# *# 10#) +# d2#
+                          !d3# = readByteAddr# addr# (i0# +# 2#) -# 48#
+                       in case leWord# (int2Word# d3#) 9## of
+                            1# -> go ((acc2# *# 10#) +# d3#) (i0# +# 3#)
+                            _ -> (# acc2#, i0# +# 2# #)
+                    _ -> (# acc1#, i0# +# 1# #)
+            _ -> (# acc0#, i0# #)
+    _ -> go acc0# i0#
  where
   go acc# i# =
     case i# >=# end# of
@@ -235,7 +289,31 @@ scanUIntAddr# addr# acc0# i0# end# = go acc0# i0#
               _ -> (# acc#, i# #)
 
 -- ---------------------------------------------------------------------------
--- 64-bit SWAR stop-byte scanners (8 bytes/step + exact scalar tail)
+-- Portable AVX2 / SSE2 SIMD C kernels (unsafe FFI, runtime CPU dispatch)
+-- ---------------------------------------------------------------------------
+
+foreign import ccall unsafe "hasp_scan_until1"
+  c_hasp_scan_until1 :: Addr# -> Int# -> Int# -> Int# -> Int#
+
+foreign import ccall unsafe "hasp_scan_until2"
+  c_hasp_scan_until2 :: Addr# -> Int# -> Int# -> Int# -> Int# -> Int#
+
+foreign import ccall unsafe "hasp_scan_until3"
+  c_hasp_scan_until3 :: Addr# -> Int# -> Int# -> Int# -> Int# -> Int# -> Int#
+
+foreign import ccall unsafe "hasp_scan_until4"
+  c_hasp_scan_until4 :: Addr# -> Int# -> Int# -> Int# -> Int# -> Int# -> Int# -> Int#
+
+foreign import ccall unsafe "hasp_scan_while_ascii_lut"
+  c_hasp_scan_while_ascii_lut :: Addr# -> Int# -> Int# -> Addr# -> Int#
+
+{-# INLINE scanWhileAsciiLutAddr# #-}
+scanWhileAsciiLutAddr# :: Addr# -> Int# -> Int# -> Addr# -> Int#
+scanWhileAsciiLutAddr# = c_hasp_scan_while_ascii_lut
+
+-- ---------------------------------------------------------------------------
+-- 64-bit SWAR + AVX2 hybrid stop-byte scanners
+-- (inline 8-byte SWAR for short tokens <= 8B, AVX2 32B/iter for longer runs)
 -- ---------------------------------------------------------------------------
 
 #if WORD_SIZE_IN_BITS == 64 && !defined(WORDS_BIGENDIAN)
@@ -254,7 +332,18 @@ hasByte# w# mask# =
 scanUntil1Addr# :: Addr# -> Int# -> Int# -> Int# -> Int#
 scanUntil1Addr# addr# i0# end# c1# =
 #if WORD_SIZE_IN_BITS == 64 && !defined(WORDS_BIGENDIAN)
-  go8 i0#
+  case i0# <=# end8# of
+    1# ->
+      let !w# = indexWordOffAddr# (plusAddr# addr# i0#) 0#
+          !m# = hasByte# w# m1#
+       in case m# of
+            0## ->
+              let !i1# = i0# +# 8#
+               in case i1# +# 32# <=# end# of
+                    1# -> c_hasp_scan_until1 addr# i1# end# c1#
+                    _ -> go8 i1#
+            _ -> i0# +# word2Int# (uncheckedShiftRL# (ctz# m#) 3#)
+    _ -> go1 i0#
  where
   !m1# = splatByte# c1#
   !end8# = end# -# 8#
@@ -284,7 +373,18 @@ scanUntil1Addr# addr# i0# end# c1# =
 scanUntil2Addr# :: Addr# -> Int# -> Int# -> Int# -> Int# -> Int#
 scanUntil2Addr# addr# i0# end# c1# c2# =
 #if WORD_SIZE_IN_BITS == 64 && !defined(WORDS_BIGENDIAN)
-  go8 i0#
+  case i0# <=# end8# of
+    1# ->
+      let !w# = indexWordOffAddr# (plusAddr# addr# i0#) 0#
+          !m# = or# (hasByte# w# m1#) (hasByte# w# m2#)
+       in case m# of
+            0## ->
+              let !i1# = i0# +# 8#
+               in case i1# +# 32# <=# end# of
+                    1# -> c_hasp_scan_until2 addr# i1# end# c1# c2#
+                    _ -> go8 i1#
+            _ -> i0# +# word2Int# (uncheckedShiftRL# (ctz# m#) 3#)
+    _ -> go1 i0#
  where
   !m1# = splatByte# c1#
   !m2# = splatByte# c2#
@@ -317,7 +417,18 @@ scanUntil2Addr# addr# i0# end# c1# c2# =
 scanUntil3Addr# :: Addr# -> Int# -> Int# -> Int# -> Int# -> Int# -> Int#
 scanUntil3Addr# addr# i0# end# c1# c2# c3# =
 #if WORD_SIZE_IN_BITS == 64 && !defined(WORDS_BIGENDIAN)
-  go8 i0#
+  case i0# <=# end8# of
+    1# ->
+      let !w# = indexWordOffAddr# (plusAddr# addr# i0#) 0#
+          !m# = or# (or# (hasByte# w# m1#) (hasByte# w# m2#)) (hasByte# w# m3#)
+       in case m# of
+            0## ->
+              let !i1# = i0# +# 8#
+               in case i1# +# 32# <=# end# of
+                    1# -> c_hasp_scan_until3 addr# i1# end# c1# c2# c3#
+                    _ -> go8 i1#
+            _ -> i0# +# word2Int# (uncheckedShiftRL# (ctz# m#) 3#)
+    _ -> go1 i0#
  where
   !m1# = splatByte# c1#
   !m2# = splatByte# c2#
@@ -353,7 +464,18 @@ scanUntil3Addr# addr# i0# end# c1# c2# c3# =
 scanUntil4Addr# :: Addr# -> Int# -> Int# -> Int# -> Int# -> Int# -> Int# -> Int#
 scanUntil4Addr# addr# i0# end# c1# c2# c3# c4# =
 #if WORD_SIZE_IN_BITS == 64 && !defined(WORDS_BIGENDIAN)
-  go8 i0#
+  case i0# <=# end8# of
+    1# ->
+      let !w# = indexWordOffAddr# (plusAddr# addr# i0#) 0#
+          !m# = or# (or# (hasByte# w# m1#) (hasByte# w# m2#)) (or# (hasByte# w# m3#) (hasByte# w# m4#))
+       in case m# of
+            0## ->
+              let !i1# = i0# +# 8#
+               in case i1# +# 32# <=# end# of
+                    1# -> c_hasp_scan_until4 addr# i1# end# c1# c2# c3# c4#
+                    _ -> go8 i1#
+            _ -> i0# +# word2Int# (uncheckedShiftRL# (ctz# m#) 3#)
+    _ -> go1 i0#
  where
   !m1# = splatByte# c1#
   !m2# = splatByte# c2#
@@ -516,7 +638,24 @@ parseIntByteArray ba# start# end#
 
 {-# INLINE scanUIntByteArray# #-}
 scanUIntByteArray# :: ByteArray# -> Int# -> Int# -> Int# -> (# Int#, Int# #)
-scanUIntByteArray# ba# acc0# i0# end# = go acc0# i0#
+scanUIntByteArray# ba# acc0# i0# end# =
+  case i0# +# 2# <# end# of
+    1# ->
+      let !d1# = readByteArray# ba# i0# -# 48#
+       in case leWord# (int2Word# d1#) 9## of
+            1# ->
+              let !acc1# = (acc0# *# 10#) +# d1#
+                  !d2# = readByteArray# ba# (i0# +# 1#) -# 48#
+               in case leWord# (int2Word# d2#) 9## of
+                    1# ->
+                      let !acc2# = (acc1# *# 10#) +# d2#
+                          !d3# = readByteArray# ba# (i0# +# 2#) -# 48#
+                       in case leWord# (int2Word# d3#) 9## of
+                            1# -> go ((acc2# *# 10#) +# d3#) (i0# +# 3#)
+                            _ -> (# acc2#, i0# +# 2# #)
+                    _ -> (# acc1#, i0# +# 1# #)
+            _ -> (# acc0#, i0# #)
+    _ -> go acc0# i0#
  where
   go acc# i# =
     case i# >=# end# of

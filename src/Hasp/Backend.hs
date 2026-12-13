@@ -52,6 +52,9 @@ data InputBackend (s :: Type) where
       backendScanUInt :: Code Q buf -> Code Q Int# -> Code Q Int# -> Code Q Int# -> Code Q (# Int#, Int# #)
     , -- | 64-bit SWAR stop-byte scanner for 1..4 stop bytes: @(buf, i#, end#, stops) -> nextPos#@.
       backendScanUntil :: Code Q buf -> Code Q Int# -> Code Q Int# -> [Word8] -> Code Q Int#
+    , -- | Optional SIMD @vpshufb@ scanner for positive ASCII character-class self-loops
+      -- given a 16-byte low-nibble bitmask table: @(buf, i#, end#, lo16) -> nextPos#@.
+      backendScanWhileAsciiLut :: Maybe (Code Q buf -> Code Q Int# -> Code Q Int# -> [Word8] -> Code Q Int#)
     , -- | Multi-byte fixed literal match for 2..8 bytes: @(buf, i#, end#, bytes) -> 1# | 0#@.
       backendMatchLit :: Code Q buf -> Code Q Int# -> Code Q Int# -> [Word8] -> Code Q Int#
     , -- | Cold 'ParseError' constructor.
@@ -105,6 +108,7 @@ byteStringBackend =
     , backendParseInt = \buf s e -> [||parseIntAddr $$buf $$s $$e||]
     , backendScanUInt = \buf acc i end -> [||scanUIntAddr# $$buf $$acc $$i $$end||]
     , backendScanUntil = emitScanUntilAddr
+    , backendScanWhileAsciiLut = Just emitScanWhileAsciiLutAddr
     , backendMatchLit = emitMatchLitAddr
     , backendColdError = \srcName owner baseOff failOff errId errTbl ->
         [||coldErrorBS $$srcName $$owner (I# $$baseOff) (I# $$failOff) (I# $$errId) $$errTbl||]
@@ -127,6 +131,7 @@ textBackend =
     , backendParseInt = \buf s e -> [||parseIntByteArray $$buf $$s $$e||]
     , backendScanUInt = \buf acc i end -> [||scanUIntByteArray# $$buf $$acc $$i $$end||]
     , backendScanUntil = emitScanUntilByteArray
+    , backendScanWhileAsciiLut = Nothing
     , backendMatchLit = emitMatchLitByteArray
     , backendColdError = \srcName owner baseOff failOff errId errTbl ->
         [||coldErrorText $$srcName $$owner (I# $$baseOff) (I# $$failOff) (I# $$errId) $$errTbl||]
@@ -149,6 +154,7 @@ shortByteStringBackend =
     , backendParseInt = \buf s e -> [||parseIntByteArray $$buf $$s $$e||]
     , backendScanUInt = \buf acc i end -> [||scanUIntByteArray# $$buf $$acc $$i $$end||]
     , backendScanUntil = emitScanUntilByteArray
+    , backendScanWhileAsciiLut = Nothing
     , backendMatchLit = emitMatchLitByteArray
     , backendColdError = \srcName owner baseOff failOff errId errTbl ->
         [||coldErrorSBS $$srcName $$owner (I# $$baseOff) (I# $$failOff) (I# $$errId) $$errTbl||]
@@ -170,6 +176,7 @@ stringBackend =
     , backendParseInt = \buf s e -> [||parseIntAddr $$buf $$s $$e||]
     , backendScanUInt = \buf acc i end -> [||scanUIntAddr# $$buf $$acc $$i $$end||]
     , backendScanUntil = emitScanUntilAddr
+    , backendScanWhileAsciiLut = Just emitScanWhileAsciiLutAddr
     , backendMatchLit = emitMatchLitAddr
     , backendColdError = \srcName owner baseOff failOff errId errTbl ->
         [||coldErrorString $$srcName $$owner (I# $$baseOff) (I# $$failOff) (I# $$errId) $$errTbl||]
@@ -185,6 +192,12 @@ packLE bs = unsafeCodeCoerce (pure (LitE (WordPrimL (foldr (\b acc -> acc * 256 
 
 intLitCode :: Int -> Code Q Int#
 intLitCode n = unsafeCodeCoerce (pure (LitE (IntPrimL (fromIntegral n))))
+
+emitScanWhileAsciiLutAddr :: Code Q Addr# -> Code Q Int# -> Code Q Int# -> [Word8] -> Code Q Int#
+emitScanWhileAsciiLutAddr buf i end lo16 =
+  let lo16Addr :: Code Q Addr#
+      lo16Addr = unsafeCodeCoerce (pure (LitE (StringPrimL lo16)))
+   in [||scanWhileAsciiLutAddr# $$buf $$i $$end $$lo16Addr||]
 
 emitScanUntilAddr :: Code Q Addr# -> Code Q Int# -> Code Q Int# -> [Word8] -> Code Q Int#
 emitScanUntilAddr buf i end = \case

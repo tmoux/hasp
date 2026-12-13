@@ -37,7 +37,7 @@ module Hasp.Lexer (
 
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
-import Hasp.Action (StagedAct, stagedConst, stagedFn)
+import Hasp.Action (StagedAct, stagedConstRaw, stagedFnRaw)
 import Hasp.Error (ErrorItem (..), ParseError, makeParseError)
 import Hasp.Regex (Regex (..), deriv, nullable, rAlt, rAlts, rAnd, rBot, rNot)
 import Hasp.Stream (Token (..))
@@ -144,7 +144,7 @@ emitConstA :: tok a -> arr () a -> LexAction arr s tok
 emitConstA = LexEmitConst
 
 emitConst :: tok a -> Code Q a -> LexAction StagedAct s tok
-emitConst t c = LexEmitConst t (stagedConst c)
+emitConst t c = LexEmitConst t (stagedConstRaw c)
 
 emitConstU :: tok a -> a -> LexAction (->) s tok
 emitConstU t x = LexEmitConst t (const x)
@@ -156,7 +156,7 @@ emitWithA :: tok a -> arr s a -> LexAction arr s tok
 emitWithA = LexEmitWith
 
 emitWith :: tok a -> Code Q (s -> a) -> LexAction StagedAct s tok
-emitWith t f = LexEmitWith t (stagedFn f)
+emitWith t f = LexEmitWith t (stagedFnRaw f)
 
 emitWithU :: tok a -> (s -> a) -> LexAction (->) s tok
 emitWithU = LexEmitWith

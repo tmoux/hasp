@@ -58,6 +58,7 @@ module Hasp.Hoas (
 import qualified Control.Applicative as CA
 import Hasp.Action (
   Action (..),
+  KnownRetRep,
   StagedAct,
   stagedConst,
   stagedFn,
@@ -229,17 +230,17 @@ toTerm t = unH t CtxZ
 -- Staged API ('Code Q' semantic actions)
 -- ---------------------------------------------------------------------------
 
-eps :: Code Q a -> StagedGrammar t a
+eps :: (KnownRetRep a) => Code Q a -> StagedGrammar t a
 eps = epsA . stagedConst
 
-epsL :: (Lift a) => a -> StagedGrammar t a
+epsL :: (KnownRetRep a, Lift a) => a -> StagedGrammar t a
 epsL = eps . liftTyped
 
-mapC :: Code Q (a -> b) -> StagedGrammar t a -> StagedGrammar t b
+mapC :: (KnownRetRep b) => Code Q (a -> b) -> StagedGrammar t a -> StagedGrammar t b
 mapC = mapA . stagedFn
 
 -- | Staged analogue of '(<$>)'.
-(<$$>) :: Code Q (a -> b) -> StagedGrammar t a -> StagedGrammar t b
+(<$$>) :: (KnownRetRep b) => Code Q (a -> b) -> StagedGrammar t a -> StagedGrammar t b
 (<$$>) = mapC
 
 infixl 4 <$$>
@@ -251,27 +252,28 @@ f <@@> x = mapA actUncurryAp (seq f x)
 infixl 4 <@@>
 
 -- | Monoidal semantic action operator (matching @asp@/@flap@).
-(==>) :: StagedGrammar t a -> Code Q (a -> b) -> StagedGrammar t b
+(==>) :: (KnownRetRep b) => StagedGrammar t a -> Code Q (a -> b) -> StagedGrammar t b
 g ==> f = mapC f g
 
 infixl 5 ==>
 
 -- | Replace a staged grammar's result with a quoted constant (ignoring its input).
-($>>) :: StagedGrammar t a -> Code Q b -> StagedGrammar t b
+($>>) :: (KnownRetRep b) => StagedGrammar t a -> Code Q b -> StagedGrammar t b
 g $>> c = mapA (actConst (stagedConst c)) g
 
 infixl 4 $>>
 
 -- | Flipped '($>>)', staged analogue of '(<$)'.
-(<$$) :: Code Q b -> StagedGrammar t a -> StagedGrammar t b
+(<$$) :: (KnownRetRep b) => Code Q b -> StagedGrammar t a -> StagedGrammar t b
 (<$$) = flip ($>>)
 
 infixl 4 <$$
 
-map2 :: Code Q (a -> b -> c) -> StagedGrammar t a -> StagedGrammar t b -> StagedGrammar t c
+map2 :: (KnownRetRep c) => Code Q (a -> b -> c) -> StagedGrammar t a -> StagedGrammar t b -> StagedGrammar t c
 map2 f a b = mapA (stagedFn2 f) (seq a b)
 
 map3 ::
+  (KnownRetRep d) =>
   Code Q (a -> b -> c -> d) ->
   StagedGrammar t a ->
   StagedGrammar t b ->
@@ -280,17 +282,18 @@ map3 ::
 map3 f a b c = mapA (stagedFn3 f) (seq (seq a b) c)
 
 -- | Zero-or-more strict left-fold compiled into an O(1)-stack tail loop.
-manyFoldL :: Code Q (acc -> a -> acc) -> Code Q acc -> StagedGrammar t a -> StagedGrammar t acc
+manyFoldL :: (KnownRetRep acc) => Code Q (acc -> a -> acc) -> Code Q acc -> StagedGrammar t a -> StagedGrammar t acc
 manyFoldL f z = foldLA (stagedFn2 f) (stagedConst z)
 
 -- | One-or-more strict left-fold compiled into an O(1)-stack tail loop.
-someFoldL :: Code Q (acc -> a -> acc) -> Code Q acc -> StagedGrammar t a -> StagedGrammar t acc
+someFoldL :: (KnownRetRep acc) => Code Q (acc -> a -> acc) -> Code Q acc -> StagedGrammar t a -> StagedGrammar t acc
 someFoldL f z p =
   share p $ \p' ->
     foldL1A (stagedFn2 f) (mapC [||\x -> $$f $$z x||] p') p'
 
 -- | One-or-more @sep@-separated strict left-fold.
 sepBy1FoldL ::
+  (KnownRetRep acc) =>
   Code Q (acc -> a -> acc) ->
   Code Q acc ->
   StagedGrammar t a ->
@@ -302,6 +305,7 @@ sepBy1FoldL f z p sep =
 
 -- | Zero-or-more @sep@-separated strict left-fold.
 sepByFoldL ::
+  (KnownRetRep acc) =>
   Code Q (acc -> a -> acc) ->
   Code Q acc ->
   StagedGrammar t a ->

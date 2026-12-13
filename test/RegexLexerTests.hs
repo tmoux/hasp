@@ -1,19 +1,30 @@
+{-# LANGUAGE MagicHash #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE TemplateHaskell #-}
 
 module RegexLexerTests where
 
+import qualified Data.Bits as Bits
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import Data.Char (chr)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Word (Word8)
+import GHC.Exts (Int (..))
 import Hasp.Error (ParseError (..))
 import Hasp.Lexer
 import Hasp.Regex
-import Hasp.Regex.ByteSet (ByteSet)
+import Hasp.Regex.ByteSet (ByteSet, ByteSetPred (..), asciiNibbleLo16, evalByteSetPred, synthesizeByteSetPred)
 import qualified Hasp.Regex.ByteSet as BSet
+import Hasp.Runtime (
+  scanUntil1Addr#,
+  scanUntil2Addr#,
+  scanUntil3Addr#,
+  scanUntil4Addr#,
+  scanWhileAsciiLutAddr#,
+  withBSBuf,
+ )
 import Hasp.Stream (Token (..))
 import Hasp.Token (Some (..), deriveToken, withSome)
 import Test.QuickCheck hiding (Some, (.&.), (==>))
@@ -251,6 +262,89 @@ propCanonicalLexerEquiv =
                             ]
 
 -- ---------------------------------------------------------------------------
+-- ByteSetPred synthesizer & AVX2 SIMD scanner soundness properties
+-- ---------------------------------------------------------------------------
+
+-- | Every synthesized ByteSetPred agrees with BSet.member on all 256 byte values.
+propByteSetPredSound :: ArbByteSet -> Property
+propByteSetPredSound (ArbByteSet bs) =
+  let p = synthesizeByteSetPred bs
+   in counterexample ("pred = " <> show p) $
+        all (\w -> evalByteSetPred p w == BSet.member w bs) [0 .. 255]
+
+-- | Narrow-span ByteSets (span < 64) synthesize exact PredOrRange / PredBitmask64 predicates.
+propByteSetPredSmallWindowSound :: Word8 -> [Word8] -> Property
+propByteSetPredSmallWindowSound base offsets =
+  let ws = [base + (o `mod` 64) | o <- offsets, fromIntegral base + fromIntegral (o `mod` 64) <= (255 :: Int)]
+      bs = BSet.fromList ws
+      p = synthesizeByteSetPred bs
+   in counterexample ("pred = " <> show p) $
+        all (\w -> evalByteSetPred p w == BSet.member w bs) [0 .. 255]
+
+-- | asciiNibbleLo16 encodes any ASCII ByteSet (subset of 0..127) with 100% precision over 0..255,
+-- and the AVX2/SSE2 C scanner agrees with a pure reference scan across unaligned offsets and lengths.
+propAsciiNibbleSimdSound :: [Word8] -> [Word8] -> Property
+propAsciiNibbleSimdSound setBytes inputBytes =
+  let asciiBs = BSet.fromList [b Bits..&. 0x7F | b <- setBytes]
+      lo16 = asciiNibbleLo16 asciiBs
+      lo16Bs = BS.pack lo16
+      inp = BS.pack inputBytes
+      tableExact =
+        all
+          ( \w ->
+              let viaTbl = w < 128 && Bits.testBit (lo16 !! fromIntegral (w Bits..&. 0x0F)) (fromIntegral (w `Bits.shiftR` 4))
+               in viaTbl == BSet.member w asciiBs
+          )
+          [0 .. 255]
+      refScan off =
+        let go i
+              | i >= BS.length inp = i
+              | BSet.member (BS.index inp i) asciiBs = go (i + 1)
+              | otherwise = i
+         in go off
+      simdScan off =
+        withBSBuf inp $ \buf# _ end# ->
+          withBSBuf lo16Bs $ \lut# _ _ ->
+            case off of
+              I# off# -> I# (scanWhileAsciiLutAddr# buf# off# end# lut#)
+      offsets = [0 .. min 35 (BS.length inp)]
+   in conjoin
+        [ counterexample "16-byte nibble table mismatch" tableExact
+        , counterexample "SIMD nibble scan mismatch" $
+            all (\o -> simdScan o == refScan o) offsets
+        ]
+
+-- | Hybrid SWAR + AVX2 scanUntil{1..4} agrees with exact reference scans across lengths 0..120.
+propScanUntilSimdSound :: [Word8] -> Word8 -> Word8 -> Word8 -> Word8 -> Property
+propScanUntilSimdSound inputBytes c1 c2 c3 c4 =
+  let inp = BS.pack inputBytes
+      ref stops off =
+        let go i
+              | i >= BS.length inp = i
+              | BS.index inp i `elem` stops = i
+              | otherwise = go (i + 1)
+         in go off
+      run1 off = withBSBuf inp $ \buf# _ end# ->
+        case (off, fromIntegral c1 :: Int) of
+          (I# o#, I# w1#) -> I# (scanUntil1Addr# buf# o# end# w1#)
+      run2 off = withBSBuf inp $ \buf# _ end# ->
+        case (off, fromIntegral c1 :: Int, fromIntegral c2 :: Int) of
+          (I# o#, I# w1#, I# w2#) -> I# (scanUntil2Addr# buf# o# end# w1# w2#)
+      run3 off = withBSBuf inp $ \buf# _ end# ->
+        case (off, fromIntegral c1 :: Int, fromIntegral c2 :: Int, fromIntegral c3 :: Int) of
+          (I# o#, I# w1#, I# w2#, I# w3#) -> I# (scanUntil3Addr# buf# o# end# w1# w2# w3#)
+      run4 off = withBSBuf inp $ \buf# _ end# ->
+        case (off, fromIntegral c1 :: Int, fromIntegral c2 :: Int, fromIntegral c3 :: Int, fromIntegral c4 :: Int) of
+          (I# o#, I# w1#, I# w2#, I# w3#, I# w4#) -> I# (scanUntil4Addr# buf# o# end# w1# w2# w3# w4#)
+      offsets = [0 .. min 35 (BS.length inp)]
+   in conjoin
+        [ all (\o -> run1 o == ref [c1] o) offsets
+        , all (\o -> run2 o == ref [c1, c2] o) offsets
+        , all (\o -> run3 o == ref [c1, c2, c3] o) offsets
+        , all (\o -> run4 o == ref [c1, c2, c3, c4] o) offsets
+        ]
+
+-- ---------------------------------------------------------------------------
 -- Unit tests (keywords, rollback, CSV, Unicode, validation errors)
 -- ---------------------------------------------------------------------------
 
@@ -338,6 +432,40 @@ unitTests =
         parseAsciiInt "42" @?= 42
         parseAsciiInt "-17" @?= -17
         parseAsciiInt "+99" @?= 99
+    , testCase "ByteSetPred synthesizer selects expected optimal forms" $ do
+        let alphaSet = BSet.union (BSet.range 65 90) (BSet.range 97 122)
+            hexAlpha = BSet.union (BSet.range 65 70) (BSet.range 97 102)
+            expSet = BSet.fromList [69, 101] -- 'E', 'e'
+            wsSet = BSet.fromList [9, 10, 13, 32]
+            wideMulti = foldr BSet.union BSet.empty [BSet.range 48 57, BSet.range 65 90, BSet.range 97 122, BSet.fromList [45, 95]]
+        synthesizeByteSetPred BSet.empty @?= PredEmpty
+        synthesizeByteSetPred BSet.full @?= PredFull
+        synthesizeByteSetPred (BSet.singleton 42) @?= PredSingle 42
+        synthesizeByteSetPred (BSet.range 48 57) @?= PredRange 48 57
+        synthesizeByteSetPred alphaSet @?= PredOrRange 32 97 122
+        synthesizeByteSetPred hexAlpha @?= PredOrRange 32 97 102
+        synthesizeByteSetPred expSet @?= PredOrRange 32 101 101
+        case synthesizeByteSetPred wsSet of
+          PredBitmask64 9 _ -> pure ()
+          other -> assertFailure ("expected PredBitmask64 for whitespace, got: " <> show other)
+        case synthesizeByteSetPred wideMulti of
+          PredLut _ -> pure ()
+          other -> assertFailure ("expected PredLut for wide identifier set, got: " <> show other)
+    , testCase "AVX2/SSE2 scanners handle lengths 0..100 and high bytes >= 0x80" $ do
+        let identSet = foldr BSet.union BSet.empty [BSet.range 65 90, BSet.range 97 122, BSet.range 48 57, BSet.fromList [45, 95]]
+            lo16Bs = BS.pack (asciiNibbleLo16 identSet)
+        mapM_
+          ( \n -> do
+              let bs = BS.replicate n 65 <> BS.singleton 0xFF <> BS.replicate 40 65
+                  gotLut = withBSBuf bs $ \buf# _ end# ->
+                    withBSBuf lo16Bs $ \lut# _ _ ->
+                      I# (scanWhileAsciiLutAddr# buf# 0# end# lut#)
+                  gotStop = withBSBuf bs $ \buf# _ end# ->
+                    I# (scanUntil1Addr# buf# 0# end# 255#)
+              gotLut @?= n
+              gotStop @?= n
+          )
+          [0 .. 100]
     ]
 
 test_regexLexer :: TestTree
@@ -348,6 +476,10 @@ test_regexLexer =
     , testProperty "ByteSet boolean algebra & conversions" propByteSetAlgebra
     , testProperty "ByteSet toRanges round-trip & minimality" propByteSetRanges
     , testProperty "ByteSet partitionClasses covers 0..255 disjointly" propPartitionClasses
+    , testProperty "ByteSetPred synthesizer soundness (all 256 bytes)" propByteSetPredSound
+    , testProperty "ByteSetPred narrow-window soundness (bitmask/OR-range)" propByteSetPredSmallWindowSound
+    , testProperty "ASCII 16-byte nibble-LUT & SIMD scanner soundness" propAsciiNibbleSimdSound
+    , testProperty "Hybrid SWAR + AVX2 scanUntil{1..4} soundness" propScanUntilSimdSound
     , testProperty "Brzozowski derivative soundness" propDerivSound
     , testProperty "Character-class partitioning soundness (Owens et al.)" propCharClassesSound
     , testProperty "Extended regex boolean ops (<|>, .&., complement, diff)" propRegexBoolOps

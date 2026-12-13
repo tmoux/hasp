@@ -1,10 +1,13 @@
 {-# LANGUAGE BangPatterns #-}
+{-# LANGUAGE CPP #-}
 {-# LANGUAGE MagicHash #-}
 {-# LANGUAGE PolyKinds #-}
 {-# LANGUAGE RecordWildCards #-}
 {-# LANGUAGE TemplateHaskellQuotes #-}
 {-# LANGUAGE UnboxedSums #-}
 {-# LANGUAGE UnboxedTuples #-}
+
+#include "MachDeps.h"
 
 module Hasp.Codegen.Fused (
   CodegenMode (..),
@@ -18,12 +21,13 @@ module Hasp.Codegen.Fused (
 import Control.Monad.State.Strict (StateT, evalStateT, gets, lift, modify')
 import qualified Data.ByteString as BS
 import qualified Data.IntMap.Strict as IM
+import qualified Data.IntSet as IS
 import Data.List (maximumBy, partition, sortOn)
 import qualified Data.Map.Strict as M
 import Data.Ord (comparing)
-import Data.Word (Word8)
-import GHC.Exts (Addr#, Int (..), Int#, RuntimeRep, TYPE)
-import Hasp.Action (StagedAct (..), applyStaged, ignoresInput)
+import Data.Word (Word64, Word8)
+import GHC.Exts (Addr#, Int (..), Int#, RuntimeRep, TYPE, Word#)
+import Hasp.Action (RetRep (..), StagedAct (..), applyStaged, ignoresInput, stagedOutRep)
 import Hasp.Backend (InputBackend (..))
 import Hasp.DGNF (LoopId, NTId, NTSeq (..), unLoopId, unNTId)
 import Hasp.Error (ErrorItem (..), ParseError)
@@ -37,9 +41,22 @@ import Hasp.Fusion (
   SomeFusedNT (..),
  )
 import Hasp.Regex (Regex (..), charClassesMany, deriv, nullable)
-import Hasp.Regex.ByteSet (ByteSet)
+import Hasp.Regex.ByteSet (ByteSet, ByteSetPred (..), synthesizeByteSetPred)
 import qualified Hasp.Regex.ByteSet as BSet
-import Hasp.Runtime (ParseRes#, addInt#, buildErrorTable, eqInt#, failDummy, geInt#, inRange#, isAsciiAlpha#, lutLookup#, subInt#)
+import Hasp.Runtime (
+  addInt#,
+  boolToTag#,
+  buildErrorTable,
+  eqInt#,
+  failDummy,
+  geInt#,
+  inBitmask64#,
+  inOrRange#,
+  inRange#,
+  lutLookup#,
+  subInt#,
+  tagToBool#,
+ )
 import Language.Haskell.TH (
   Body (..),
   Clause (..),
@@ -51,6 +68,7 @@ import Language.Haskell.TH (
   Name,
   Pat (..),
   Q,
+  Type (..),
   newName,
   unTypeCode,
   unsafeCodeCoerce,
@@ -63,62 +81,299 @@ data CodegenMode
   deriving (Eq, Show)
 
 -- ---------------------------------------------------------------------------
--- Typed Code Q Primitives (all type-checked at library compile time!)
+-- Stage-0 Return Representation Specialization (Unboxed () / Int / Bool)
+-- ---------------------------------------------------------------------------
+
+data RetKind
+  = RKUnit
+  | RKInt
+  | RKBool
+  | RKBoxed
+  deriving (Eq, Ord, Show)
+
+-- | Existentially-erased phantom result carrier used internally in Stage-0 codegen
+-- once a state's concrete Stage-1 unboxed tuple representation ('RetKind') is fixed.
+data ErasedRes
+
+retRepToKind :: RetRep a -> RetKind
+retRepToKind = \case
+  RepUnit -> RKUnit
+  RepInt -> RKInt
+  RepBool -> RKBool
+  RepBoxed -> RKBoxed
+
+preferRK :: RetKind -> RetKind -> RetKind
+preferRK RKBoxed b = b
+preferRK a _ = a
+
+payloadRK :: FusedPayload StagedAct s x -> RetKind
+payloadRK = \case
+  PayloadUnit -> RKUnit
+  PayloadInt -> RKInt
+  PayloadConst c -> retRepToKind (stagedOutRep c)
+  PayloadWith f -> retRepToKind (stagedOutRep f)
+  PayloadSlice -> RKBoxed
+
+seqRK :: IM.IntMap RetKind -> IM.IntMap RetKind -> RetKind -> NTSeq StagedAct x r -> RetKind
+seqRK ntRKs loopRKs = go
+ where
+  go :: RetKind -> NTSeq StagedAct a b -> RetKind
+  go cur = \case
+    NTNil -> cur
+    NTCons nid (NTMap SSnd rest) ->
+      go (IM.findWithDefault RKBoxed (unNTId nid) ntRKs) rest
+    NTCons _ (NTMap SFst rest) ->
+      go cur rest
+    NTCons _ rest ->
+      go RKBoxed rest
+    NTMap SId rest ->
+      go cur rest
+    NTMap act rest ->
+      go (retRepToKind (stagedOutRep act)) rest
+    NTLoop lid rest ->
+      go (IM.findWithDefault RKBoxed (unLoopId lid) loopRKs) rest
+
+computeRetKinds :: FusedGrammar StagedAct s a -> (IM.IntMap RetKind, IM.IntMap RetKind)
+computeRetKinds fg =
+  let loopRKs =
+        IM.map
+          (\(SomeFusedLoop (FusedLoop _ stepAct _ _ _)) -> retRepToKind (stagedOutRep stepAct))
+          fg.fusedLoops
+      stepNTs :: IM.IntMap RetKind -> IM.IntMap RetKind
+      stepNTs curNTs =
+        IM.mapWithKey
+          ( \nid (SomeFusedNT FusedNT{fntProds, fntEps}) ->
+              let prev = IM.findWithDefault RKBoxed nid curNTs
+                  epsRK = maybe RKBoxed (retRepToKind . stagedOutRep) fntEps
+                  prodRKs =
+                    [ seqRK curNTs loopRKs (payloadRK payload) tailSeq
+                    | FusedProd _ payload tailSeq <- fntProds
+                    ]
+               in foldr preferRK prev (epsRK : prodRKs)
+          )
+          fg.fusedNTs
+      fixNTs m =
+        let m' = stepNTs m
+         in if m' == m then m else fixNTs m'
+      inferredNTs = fixNTs (IM.map (const RKBoxed) fg.fusedNTs)
+
+      markSeq :: Bool -> NTSeq StagedAct x r -> IS.IntSet -> IS.IntSet
+      markSeq parentUsed = go
+       where
+        go :: NTSeq StagedAct p q -> IS.IntSet -> IS.IntSet
+        go = \case
+          NTNil -> id
+          NTCons _ (NTMap SFst rest) -> go rest
+          NTCons nid (NTMap SSnd NTNil) ->
+            if parentUsed then IS.insert (unNTId nid) else id
+          NTCons nid (NTMap SSnd rest) ->
+            IS.insert (unNTId nid) . go rest
+          NTCons nid rest ->
+            IS.insert (unNTId nid) . go rest
+          NTMap _ rest -> go rest
+          NTLoop _ rest -> go rest
+
+      stepUsed :: IS.IntSet -> IS.IntSet
+      stepUsed used =
+        let fromLoops =
+              foldr
+                ( \(SomeFusedLoop (FusedLoop _ _ prods _ _)) acc ->
+                    foldr (\(FusedProd _ _ s) -> markSeq True s) acc prods
+                )
+                used
+                (IM.elems fg.fusedLoops)
+         in IM.foldrWithKey
+              ( \nid (SomeFusedNT FusedNT{fntProds}) acc ->
+                  let pUsed = IS.member nid used
+                   in foldr (\(FusedProd _ _ s) -> markSeq pUsed s) acc fntProds
+              )
+              fromLoops
+              fg.fusedNTs
+
+      fixUsed s =
+        let s' = stepUsed s
+         in if s' == s then s else fixUsed s'
+      usedNTs = fixUsed (IS.singleton (unNTId fg.fusedStart))
+      finalNTs =
+        IM.mapWithKey
+          (\nid rk -> if IS.member nid usedNTs then rk else RKUnit)
+          inferredNTs
+   in (finalNTs, loopRKs)
+
+-- ---------------------------------------------------------------------------
+-- Typed Code Q Primitives (specialized by concrete Stage-0 RetKind)
 -- ---------------------------------------------------------------------------
 
 intPrimCode :: Int -> Code Q Int#
 intPrimCode n = unsafeCodeCoerce (pure (LitE (IntPrimL (fromIntegral n))))
 
-okCode :: Code Q a -> Code Q Int# -> Code Q (ParseRes# a)
-okCode val pos = [||let !_v = $$val in (# 0#, $$pos, _v #)||]
+okCodeRK :: RetKind -> Code Q a -> Code Q Int# -> Code Q ErasedRes
+okCodeRK rk val pos = case rk of
+  RKUnit -> unsafeCodeCoerce (unTypeCode [||(# 0#, $$pos #)||])
+  RKInt ->
+    unsafeCodeCoerce $ do
+      vE <- unTypeCode val
+      pE <- unTypeCode pos
+      vName <- newName "_vi"
+      let intTy = ConT ''Int
+      pure $
+        CaseE
+          (SigE vE intTy)
+          [ Match
+              (ConP 'I# [] [VarP vName])
+              (NormalB (UnboxedTupE [Just (LitE (IntPrimL 0)), Just pE, Just (VarE vName)]))
+              []
+          ]
+  RKBool ->
+    unsafeCodeCoerce $ do
+      vE <- unTypeCode val
+      pE <- unTypeCode pos
+      bName <- newName "_vb"
+      let boolTy = ConT ''Bool
+      tagE <- unTypeCode [||boolToTag# $$(unsafeCodeCoerce (pure (VarE bName)))||]
+      pure $
+        LetE
+          [ValD (BangP (VarP bName)) (NormalB (SigE vE boolTy)) []]
+          (UnboxedTupE [Just (LitE (IntPrimL 0)), Just pE, Just tagE])
+  RKBoxed ->
+    unsafeCodeCoerce (unTypeCode [||let !_v = $$val in (# 0#, $$pos, _v #)||])
 
-failCode :: Code Q Int# -> Code Q Int# -> Code Q (ParseRes# a)
-failCode off errId = [||(# addInt# $$errId 1#, $$off, failDummy #)||]
+failCodeRK :: RetKind -> Code Q Int# -> Code Q Int# -> Code Q ErasedRes
+failCodeRK rk off errId = case rk of
+  RKUnit -> unsafeCodeCoerce (unTypeCode [||(# addInt# $$errId 1#, $$off #)||])
+  RKInt -> unsafeCodeCoerce (unTypeCode [||(# addInt# $$errId 1#, $$off, 0# #)||])
+  RKBool -> unsafeCodeCoerce (unTypeCode [||(# addInt# $$errId 1#, $$off, 0# #)||])
+  RKBoxed -> unsafeCodeCoerce (unTypeCode [||(# addInt# $$errId 1#, $$off, failDummy #)||])
 
--- | Typed pattern match on @ParseRes# a@ returning @ParseRes# b@.
-matchRes ::
-  Code Q (ParseRes# a) ->
-  (Code Q Int# -> Code Q Int# -> Code Q (ParseRes# b)) ->
-  (Code Q a -> Code Q Int# -> Code Q (ParseRes# b)) ->
-  Code Q (ParseRes# b)
-matchRes res onFail onOk =
-  [||
-  case $$res of
-    (# _fe, _fp, _x #) ->
-      case _fe of
-        0# -> $$(onOk [||_x||] [||_fp||])
-        _ -> $$(onFail [||_fp||] [||subInt# _fe 1#||])
-  ||]
+-- | Pattern match on a parser result with known 'RetKind', returning any 'r'.
+matchResRK ::
+  forall a (rep :: RuntimeRep) (r :: TYPE rep).
+  RetKind ->
+  Code Q ErasedRes ->
+  (Code Q Int# -> Code Q Int# -> Code Q r) ->
+  (Code Q a -> Code Q Int# -> Code Q r) ->
+  Code Q r
+matchResRK rk res onFail onOk =
+  unsafeCodeCoerce $ do
+    rE <- unTypeCode res
+    feName <- newName "_fe"
+    fpName <- newName "_fp"
+    let feC :: Code Q Int#
+        feC = unsafeCodeCoerce (pure (VarE feName))
+        fpC :: Code Q Int#
+        fpC = unsafeCodeCoerce (pure (VarE fpName))
+    failE <- unTypeCode (onFail fpC [||subInt# $$feC 1#||])
+    case rk of
+      RKUnit -> do
+        okE <- unTypeCode (onOk (unsafeCodeCoerce (unTypeCode [||()||])) fpC)
+        pure $
+          CaseE
+            rE
+            [ Match
+                (UnboxedTupP [VarP feName, VarP fpName])
+                ( NormalB $
+                    CaseE
+                      (VarE feName)
+                      [ Match (LitP (IntPrimL 0)) (NormalB okE) []
+                      , Match WildP (NormalB failE) []
+                      ]
+                )
+                []
+            ]
+      RKInt -> do
+        viName <- newName "_vi"
+        let viC :: Code Q a
+            viC = unsafeCodeCoerce (unTypeCode [||I# $$(unsafeCodeCoerce (pure (VarE viName)))||])
+        okE <- unTypeCode (onOk viC fpC)
+        pure $
+          CaseE
+            rE
+            [ Match
+                (UnboxedTupP [VarP feName, VarP fpName, VarP viName])
+                ( NormalB $
+                    CaseE
+                      (VarE feName)
+                      [ Match (LitP (IntPrimL 0)) (NormalB okE) []
+                      , Match WildP (NormalB failE) []
+                      ]
+                )
+                []
+            ]
+      RKBool -> do
+        vbName <- newName "_vb"
+        let vbC :: Code Q a
+            vbC = unsafeCodeCoerce (unTypeCode [||tagToBool# $$(unsafeCodeCoerce (pure (VarE vbName)))||])
+        okE <- unTypeCode (onOk vbC fpC)
+        pure $
+          CaseE
+            rE
+            [ Match
+                (UnboxedTupP [VarP feName, VarP fpName, VarP vbName])
+                ( NormalB $
+                    CaseE
+                      (VarE feName)
+                      [ Match (LitP (IntPrimL 0)) (NormalB okE) []
+                      , Match WildP (NormalB failE) []
+                      ]
+                )
+                []
+            ]
+      RKBoxed -> do
+        xName <- newName "_x"
+        let xC :: Code Q a
+            xC = unsafeCodeCoerce (pure (VarE xName))
+        okE <- unTypeCode (onOk xC fpC)
+        pure $
+          CaseE
+            rE
+            [ Match
+                (UnboxedTupP [VarP feName, VarP fpName, VarP xName])
+                ( NormalB $
+                    CaseE
+                      (VarE feName)
+                      [ Match (LitP (IntPrimL 0)) (NormalB okE) []
+                      , Match WildP (NormalB failE) []
+                      ]
+                )
+                []
+            ]
 
--- | Typed pattern match on @ParseRes# a@ discarding the parsed value (for @SFst@).
-matchResDiscard ::
-  Code Q (ParseRes# a) ->
-  (Code Q Int# -> Code Q Int# -> Code Q (ParseRes# b)) ->
-  (Code Q Int# -> Code Q (ParseRes# b)) ->
-  Code Q (ParseRes# b)
-matchResDiscard res onFail onOk =
-  [||
-  case $$res of
-    (# _fe, _fp, _ #) ->
-      case _fe of
-        0# -> $$(onOk [||_fp||])
-        _ -> $$(onFail [||_fp||] [||subInt# _fe 1#||])
-  ||]
-
--- | Typed pattern match on @ParseRes# a@ returning a boxed result @b :: Type@.
-matchResBoxed ::
-  Code Q (ParseRes# a) ->
-  (Code Q Int# -> Code Q Int# -> Code Q b) ->
-  (Code Q a -> Code Q Int# -> Code Q b) ->
-  Code Q b
-matchResBoxed res onFail onOk =
-  [||
-  case $$res of
-    (# _fe, _fp, _x #) ->
-      case _fe of
-        0# -> $$(onOk [||_x||] [||_fp||])
-        _ -> $$(onFail [||_fp||] [||subInt# _fe 1#||])
-  ||]
+-- | Pattern match on a parser result with known 'RetKind', discarding the parsed value.
+matchResDiscardRK ::
+  forall (rep :: RuntimeRep) (r :: TYPE rep).
+  RetKind ->
+  Code Q ErasedRes ->
+  (Code Q Int# -> Code Q Int# -> Code Q r) ->
+  (Code Q Int# -> Code Q r) ->
+  Code Q r
+matchResDiscardRK rk res onFail onOk =
+  unsafeCodeCoerce $ do
+    rE <- unTypeCode res
+    feName <- newName "_fe"
+    fpName <- newName "_fp"
+    let feC :: Code Q Int#
+        feC = unsafeCodeCoerce (pure (VarE feName))
+        fpC :: Code Q Int#
+        fpC = unsafeCodeCoerce (pure (VarE fpName))
+    failE <- unTypeCode (onFail fpC [||subInt# $$feC 1#||])
+    okE <- unTypeCode (onOk fpC)
+    let tupPat = case rk of
+          RKUnit -> UnboxedTupP [VarP feName, VarP fpName]
+          _ -> UnboxedTupP [VarP feName, VarP fpName, WildP]
+    pure $
+      CaseE
+        rE
+        [ Match
+            tupPat
+            ( NormalB $
+                CaseE
+                  (VarE feName)
+                  [ Match (LitP (IntPrimL 0)) (NormalB okE) []
+                  , Match WildP (NormalB failE) []
+                  ]
+            )
+            []
+        ]
 
 -- ---------------------------------------------------------------------------
 -- Typed ErrorItem / ErrorTable Lifting (100% Code Q)
@@ -184,67 +439,83 @@ emitByteDispatch bCode branches defaultCode =
   totalSingletons = sum [BSet.size bs | (bs, _) <- singletonBrs]
   rangeDispatch = foldr (emitRangeBranch bCode) defaultCode rangeBrs
 
+wordPrimCode :: Word64 -> Code Q Word#
+wordPrimCode w = unsafeCodeCoerce (pure (LitE (WordPrimL (fromIntegral w))))
+
+emitCondBranch ::
+  forall (rep :: RuntimeRep) (r :: TYPE rep).
+  Code Q Int# ->
+  Code Q r ->
+  Code Q r ->
+  Code Q r
+emitCondBranch condCode branchCode fallbackCode =
+  unsafeCodeCoerce $ do
+    condE <- unTypeCode condCode
+    brE <- unTypeCode branchCode
+    nxE <- unTypeCode fallbackCode
+    pure $
+      CaseE
+        condE
+        [ Match (LitP (IntPrimL 1)) (NormalB brE) []
+        , Match WildP (NormalB nxE) []
+        ]
+
 emitRangeBranch ::
   forall (rep :: RuntimeRep) (r :: TYPE rep).
   Code Q Int# ->
   (ByteSet, Code Q r) ->
   Code Q r ->
   Code Q r
-emitRangeBranch bCode (bs, branchCode) fallbackCode
-  | ranges == [(65, 90), (97, 122)] =
-      unsafeCodeCoerce $ do
-        cond <- unTypeCode [||isAsciiAlpha# $$bCode||]
-        brE <- unTypeCode branchCode
-        nxE <- unTypeCode fallbackCode
-        pure $
-          CaseE
-            cond
-            [ Match (LitP (IntPrimL 1)) (NormalB brE) []
-            , Match WildP (NormalB nxE) []
-            ]
-  | length ranges >= 3 =
-      unsafeCodeCoerce $ do
-        let lutBytes :: [Word8]
-            lutBytes = [if BSet.member w bs then 1 else 0 | w <- [0 .. 255]]
-            lutAddrC :: Code Q Addr#
-            lutAddrC = unsafeCodeCoerce (pure (LitE (StringPrimL lutBytes)))
-        cond <- unTypeCode [||lutLookup# $$lutAddrC $$bCode||]
-        brE <- unTypeCode branchCode
-        nxE <- unTypeCode fallbackCode
-        pure $
-          CaseE
-            cond
-            [ Match (LitP (IntPrimL 1)) (NormalB brE) []
-            , Match WildP (NormalB nxE) []
-            ]
-  | otherwise =
-      foldr checkRange fallbackCode ranges
+emitRangeBranch bCode (bs, branchCode) fallbackCode =
+  case synthesizeByteSetPred bs of
+    PredEmpty -> fallbackCode
+    PredFull -> branchCode
+    PredSingle c ->
+      emitCondBranch [||eqInt# $$bCode $$(intPrimCode (fromIntegral c))||] branchCode fallbackCode
+    PredRange lo hi ->
+      emitCondBranch
+        [||inRange# $$bCode $$(intPrimCode (fromIntegral lo)) $$(intPrimCode (fromIntegral hi))||]
+        branchCode
+        fallbackCode
+    PredOrRange mask lo' hi' ->
+      emitCondBranch
+        [||
+        inOrRange#
+          $$bCode
+          $$(intPrimCode (fromIntegral mask))
+          $$(intPrimCode (fromIntegral lo'))
+          $$(intPrimCode (fromIntegral hi'))
+        ||]
+        branchCode
+        fallbackCode
+#if WORD_SIZE_IN_BITS == 64
+    PredBitmask64 base mask64 ->
+      emitCondBranch
+        [||inBitmask64# $$bCode $$(intPrimCode (fromIntegral base)) $$(wordPrimCode mask64)||]
+        branchCode
+        fallbackCode
+#else
+    PredBitmask64 _ _ -> emitLut bs
+#endif
+    PredRanges2 lo1 hi1 lo2 hi2 ->
+      let check2 =
+            emitCondBranch
+              [||inRange# $$bCode $$(intPrimCode (fromIntegral lo2)) $$(intPrimCode (fromIntegral hi2))||]
+              branchCode
+              fallbackCode
+       in emitCondBranch
+            [||inRange# $$bCode $$(intPrimCode (fromIntegral lo1)) $$(intPrimCode (fromIntegral hi1))||]
+            branchCode
+            check2
+    PredLut lutSet -> emitLut lutSet
  where
-  ranges = BSet.toRanges bs
-  checkRange :: (Word8, Word8) -> Code Q r -> Code Q r
-  checkRange (lo, hi) nextCode
-    | lo == hi =
-        unsafeCodeCoerce $ do
-          cond <- unTypeCode [||eqInt# $$bCode $$(intPrimCode (fromIntegral lo))||]
-          brE <- unTypeCode branchCode
-          nxE <- unTypeCode nextCode
-          pure $
-            CaseE
-              cond
-              [ Match (LitP (IntPrimL 1)) (NormalB brE) []
-              , Match WildP (NormalB nxE) []
-              ]
-    | otherwise =
-        unsafeCodeCoerce $ do
-          cond <- unTypeCode [||inRange# $$bCode $$(intPrimCode (fromIntegral lo)) $$(intPrimCode (fromIntegral hi))||]
-          brE <- unTypeCode branchCode
-          nxE <- unTypeCode nextCode
-          pure $
-            CaseE
-              cond
-              [ Match (LitP (IntPrimL 1)) (NormalB brE) []
-              , Match WildP (NormalB nxE) []
-              ]
+  emitLut :: ByteSet -> Code Q r
+  emitLut lutSet =
+    let lutBytes :: [Word8]
+        lutBytes = [if BSet.member w lutSet then 1 else 0 | w <- [0 .. 255]]
+        lutAddrC :: Code Q Addr#
+        lutAddrC = unsafeCodeCoerce (pure (LitE (StringPrimL lutBytes)))
+     in emitCondBranch [||lutLookup# $$lutAddrC $$bCode||] branchCode fallbackCode
 
 -- ---------------------------------------------------------------------------
 -- Typed Environment + Isolated Heterogeneous LetRec Boundary
@@ -290,9 +561,18 @@ data CGEnv s a = CGEnv
   , envParseInt :: Code Q Int# -> Code Q Int# -> Code Q Int
   , envScanUInt :: Code Q Int# -> Code Q Int# -> Code Q Int# -> Code Q (# Int#, Int# #)
   , envScanUntil :: Code Q Int# -> Code Q Int# -> [Word8] -> Code Q Int#
+  , envScanWhileAsciiLut :: Maybe (Code Q Int# -> Code Q Int# -> [Word8] -> Code Q Int#)
   , envMatchLit :: Code Q Int# -> Code Q Int# -> [Word8] -> Code Q Int#
   , envGrammar :: FusedGrammar StagedAct s a
+  , envNTRKs :: !(IM.IntMap RetKind)
+  , envLoopRKs :: !(IM.IntMap RetKind)
   }
+
+lookupNTRK :: CGEnv s a -> Int -> RetKind
+lookupNTRK env nid = IM.findWithDefault RKBoxed nid env.envNTRKs
+
+lookupLoopRK :: CGEnv s a -> Int -> RetKind
+lookupLoopRK env lid = IM.findWithDefault RKBoxed lid env.envLoopRKs
 
 data CGState = CGState
   { cgStateNames :: !(M.Map StateKey Name)
@@ -369,7 +649,8 @@ generateFusedParserWithName InputBackend{..} srcName fg =
    in \inp ->
         $$( backendWithBuf [||inp||] $ \ownerCode bufCode baseStartCode endCode ->
               unsafeCodeCoerce $ do
-                let env =
+                let (ntRKs, loopRKs) = computeRetKinds fg
+                    env =
                       CGEnv
                         { envEnd = endCode
                         , envReadByte = backendReadByte bufCode
@@ -377,8 +658,11 @@ generateFusedParserWithName InputBackend{..} srcName fg =
                         , envParseInt = backendParseInt bufCode
                         , envScanUInt = backendScanUInt bufCode
                         , envScanUntil = backendScanUntil bufCode
+                        , envScanWhileAsciiLut = fmap (\f -> f bufCode) backendScanWhileAsciiLut
                         , envMatchLit = backendMatchLit bufCode
                         , envGrammar = fg
+                        , envNTRKs = ntRKs
+                        , envLoopRKs = loopRKs
                         }
                 (startFn, mSkipFn, decls) <- flip evalStateT (CGState M.empty [] 0) $ do
                   sFn <- ensureNTEntry env (unNTId fg.fusedStart)
@@ -389,7 +673,8 @@ generateFusedParserWithName InputBackend{..} srcName fg =
                   ds <- gets (reverse . cgDecls)
                   pure (sFn, mSk, ds)
 
-                let startCall :: Code Q (ParseRes# a)
+                let startRK = lookupNTRK env (unNTId fg.fusedStart)
+                    startCall :: Code Q ErasedRes
                     startCall = callStateName startFn [unTypeCode baseStartCode]
 
                     checkEof :: Code Q a -> Code Q Int# -> Code Q (Either ParseError a)
@@ -415,7 +700,8 @@ generateFusedParserWithName InputBackend{..} srcName fg =
                     body =
                       bindLetRec
                         decls
-                        ( matchResBoxed
+                        ( matchResRK
+                            startRK
                             startCall
                             (\fo fe -> [||Left $$(backendColdError (liftTyped srcName) ownerCode baseStartCode fo fe [||errTable||])||])
                             onSuccess
@@ -443,7 +729,8 @@ generateFusedPrefixParserWithName InputBackend{..} srcName fg =
    in \inp ->
         $$( backendWithBuf [||inp||] $ \ownerCode bufCode baseStartCode endCode ->
               unsafeCodeCoerce $ do
-                let env =
+                let (ntRKs, loopRKs) = computeRetKinds fg
+                    env =
                       CGEnv
                         { envEnd = endCode
                         , envReadByte = backendReadByte bufCode
@@ -451,21 +738,26 @@ generateFusedPrefixParserWithName InputBackend{..} srcName fg =
                         , envParseInt = backendParseInt bufCode
                         , envScanUInt = backendScanUInt bufCode
                         , envScanUntil = backendScanUntil bufCode
+                        , envScanWhileAsciiLut = fmap (\f -> f bufCode) backendScanWhileAsciiLut
                         , envMatchLit = backendMatchLit bufCode
                         , envGrammar = fg
+                        , envNTRKs = ntRKs
+                        , envLoopRKs = loopRKs
                         }
                 (startFn, decls) <- flip evalStateT (CGState M.empty [] 0) $ do
                   sFn <- ensureNTEntry env (unNTId fg.fusedStart)
                   ds <- gets (reverse . cgDecls)
                   pure (sFn, ds)
 
-                let startCall :: Code Q (ParseRes# a)
+                let startRK = lookupNTRK env (unNTId fg.fusedStart)
+                    startCall :: Code Q ErasedRes
                     startCall = callStateName startFn [unTypeCode baseStartCode]
                     body :: Code Q (Either ParseError (a, s))
                     body =
                       bindLetRec
                         decls
-                        ( matchResBoxed
+                        ( matchResRK
+                            startRK
                             startCall
                             (\fo fe -> [||Left $$(backendColdError (liftTyped srcName) ownerCode baseStartCode fo fe [||errTable||])||])
                             (\v p -> [||Right ($$v, $$(backendDrop ownerCode p endCode))||])
@@ -480,7 +772,8 @@ countFusedStates InputBackend{..} fg = do
   ownerName <- newName "_owner"
   bufName <- newName "_buf"
   endName <- newName "_end"
-  let ownerCode = unsafeCodeCoerce (pure (VarE ownerName))
+  let (ntRKs, loopRKs) = computeRetKinds fg
+      ownerCode = unsafeCodeCoerce (pure (VarE ownerName))
       bufCode = unsafeCodeCoerce (pure (VarE bufName))
       env =
         CGEnv
@@ -490,8 +783,11 @@ countFusedStates InputBackend{..} fg = do
           , envParseInt = backendParseInt bufCode
           , envScanUInt = backendScanUInt bufCode
           , envScanUntil = backendScanUntil bufCode
+          , envScanWhileAsciiLut = fmap (\f -> f bufCode) backendScanWhileAsciiLut
           , envMatchLit = backendMatchLit bufCode
           , envGrammar = fg
+          , envNTRKs = ntRKs
+          , envLoopRKs = loopRKs
           }
   flip evalStateT (CGState M.empty [] 0) $ do
     _ <- ensureNTEntry env (unNTId fg.fusedStart)
@@ -576,6 +872,80 @@ ensureSkipState :: CGEnv s a -> Regex -> CGM Name
 ensureSkipState env skipR =
   ensureState env (StateKey OwnerSkip [] skipR RBot ContSkip False)
 
+-- | Emit a skip transition: inline an accumulator-free @joinrec@ (or SWAR/SIMD scan)
+-- when the residual skip regex is a single character-class star @RStar (RSet bs)@,
+-- falling back to the shared 'OwnerSkip' helper for multi-state skip regexes.
+emitSkipTransition ::
+  forall s a (rep :: RuntimeRep) (r :: TYPE rep).
+  CGEnv s a ->
+  Regex ->
+  Code Q Int# ->
+  Code Q Int# ->
+  (Code Q Int# -> CGM (Code Q r)) ->
+  CGM (Code Q r)
+emitSkipTransition env skipR' r' nextI onDone = case skipR' of
+  RStar (RSet bs) -> do
+    let stopCount = 256 - BSet.size bs
+    spName <- lift (newName "_sp")
+    let spC :: Code Q Int#
+        spC = unsafeCodeCoerce (pure (VarE spName))
+    doneC <- onDone spC
+    if stopCount >= 1 && stopCount <= 4
+      then do
+        let stopBytes = BSet.toList (BSet.complement bs)
+            scanC = env.envScanUntil nextI env.envEnd stopBytes
+        pure $
+          unsafeCodeCoerce $ do
+            scanE <- unTypeCode scanC
+            doneE <- unTypeCode doneC
+            pure $ CaseE scanE [Match (VarP spName) (NormalB doneE) []]
+      else do
+        wgoName <- lift (newName "_wgo")
+        wiName <- lift (newName "_wi")
+        wbName <- lift (newName "_wb")
+        let wiC :: Code Q Int#
+            wiC = unsafeCodeCoerce (pure (VarE wiName))
+            wbC :: Code Q Int#
+            wbC = unsafeCodeCoerce (pure (VarE wbName))
+            recCall :: Code Q Int#
+            recCall = callStateName wgoName [unTypeCode [||addInt# $$wiC 1#||]]
+            dispC :: Code Q Int#
+            dispC = emitByteDispatch wbC [(bs, recCall)] wiC
+        pure $
+          unsafeCodeCoerce $ do
+            condE <- unTypeCode [||geInt# $$wiC $$(env.envEnd)||]
+            bReadE <- unTypeCode (env.envReadByte wiC)
+            dispE <- unTypeCode dispC
+            nextIE <- unTypeCode nextI
+            doneE <- unTypeCode doneC
+            let loopBodyE =
+                  CaseE
+                    condE
+                    [ Match (LitP (IntPrimL 1)) (NormalB (VarE wiName)) []
+                    , Match
+                        WildP
+                        (NormalB (LetE [ValD (VarP wbName) (NormalB bReadE) []] dispE))
+                        []
+                    ]
+                wgoDec = FunD wgoName [Clause [VarP wiName] (NormalB loopBodyE) []]
+            pure $
+              LetE
+                [wgoDec]
+                (CaseE (AppE (VarE wgoName) nextIE) [Match (VarP spName) (NormalB doneE) []])
+  _ -> do
+    sFn <- ensureSkipState env skipR'
+    spName <- lift (newName "_sp")
+    let spC :: Code Q Int#
+        spC = unsafeCodeCoerce (pure (VarE spName))
+        skipCall :: Code Q Int#
+        skipCall = callStateName sFn [unTypeCode r', unTypeCode nextI]
+    doneC <- onDone spC
+    pure $
+      unsafeCodeCoerce $ do
+        skipE <- unTypeCode skipCall
+        doneE <- unTypeCode doneC
+        pure $ CaseE skipE [Match (VarP spName) (NormalB doneE) []]
+
 ensureState :: CGEnv s a -> StateKey -> CGM Name
 ensureState env sk = do
   mExisting <- gets (M.lookup sk . cgStateNames)
@@ -625,12 +995,10 @@ ensureState env sk = do
                     nFn
                     ([unTypeCode startC] <> [unTypeCode r' | contNeedsR nextKey.skCont] <> [unTypeCode nextI])
               )
-              (\skipR' r' nextI -> do
-                sFn <- ensureSkipState env skipR'
-                skipEntry <- ensureTrailingSkipEntry env
-                let skipCall :: Code Q Int#
-                    skipCall = callStateName sFn [unTypeCode r', unTypeCode nextI]
-                pure [||case $$skipCall of _sp -> $$(callStateName skipEntry [unTypeCode [||_sp||]])||]
+              (\skipR' r' nextI ->
+                emitSkipTransition env skipR' r' nextI $ \spC -> do
+                  skipEntry <- ensureTrailingSkipEntry env
+                  pure $ callStateName skipEntry [unTypeCode spC]
               )
               (\_ _ _ -> error "Hasp.Codegen.Fused: unexpected TargetScanUInt inside OwnerTrailingSkip")
         OwnerNT nid ->
@@ -651,14 +1019,12 @@ ensureState env sk = do
                         nFn
                         ([unTypeCode startC] <> [unTypeCode r' | contNeedsR nextKey.skCont] <> [unTypeCode nextI])
                   )
-                  (\skipR' r' nextI -> do
-                    sFn <- ensureSkipState env skipR'
-                    entryFn <- ensureNTEntry env nid
-                    let skipCall :: Code Q Int#
-                        skipCall = callStateName sFn [unTypeCode r', unTypeCode nextI]
-                    pure [||case $$skipCall of _sp -> $$(callStateName entryFn [unTypeCode [||_sp||]])||]
+                  (\skipR' r' nextI ->
+                    emitSkipTransition env skipR' r' nextI $ \spC -> do
+                      entryFn <- ensureNTEntry env nid
+                      pure $ callStateName entryFn [unTypeCode spC]
                   )
-                  (\pIdx bCode nextI -> emitNTScanUInt env fnt pIdx bCode nextI)
+                  (\pIdx bCode nextI -> emitNTScanUInt env nid fnt pIdx bCode nextI)
         OwnerLoop lid ->
           case IM.lookup lid env.envGrammar.fusedLoops of
             Nothing -> error ("Hasp.Codegen.Fused: missing Loop #" <> show lid)
@@ -683,12 +1049,10 @@ ensureState env sk = do
                                 <> [unTypeCode nextI]
                             )
                       )
-                      (\skipR' r' nextI -> do
-                        sFn <- ensureSkipState env skipR'
-                        entryFn <- ensureLoopEntry env lid
-                        let skipCall :: Code Q Int#
-                            skipCall = callStateName sFn [unTypeCode r', unTypeCode nextI]
-                        pure [||case $$skipCall of _sp -> $$(callStateName entryFn [unTypeCode accC, unTypeCode [||_sp||]])||]
+                      (\skipR' r' nextI ->
+                        emitSkipTransition env skipR' r' nextI $ \spC -> do
+                          entryFn <- ensureLoopEntry env lid
+                          pure $ callStateName entryFn [unTypeCode accC, unTypeCode spC]
                       )
                       (\pIdx bCode nextI -> emitLoopScanUInt env lid floop pIdx accC bCode nextI)
       modify' $ \st -> st{cgDecls = bodyDecl : st.cgDecls}
@@ -789,17 +1153,29 @@ emitStateBodyNormal env sk curRC iC onFinish onCall onSkipCall onScanUInt = do
       classTargets = map (classifyClass env sk) classes
       grouped = M.toList $ M.fromListWith BSet.union [(t, cls) | (cls, t) <- classTargets]
 
-      -- Detect a high-coverage direct self-loop (1..4 stop bytes) for 64-bit SWAR scanning.
-      mSelfLoop :: Maybe (Target, Bool, [Word8])
+      -- Detect a high-coverage direct self-loop (1..4 stop bytes) for SWAR/SIMD scanning,
+      -- or a multi-range positive ASCII self-loop for AVX2 vpshufb nibble-LUT scanning.
+      mSelfLoop :: Maybe (Target, Bool, Code Q Int# -> Code Q Int#)
       mSelfLoop =
-        case [ (t, updR, BSet.toList (BSet.complement bs))
+        case [ (t, updR, \idxC -> env.envScanUntil idxC env.envEnd (BSet.toList (BSet.complement bs)))
              | (t@(TargetCall nextKey updR), bs) <- grouped
              , nextKey == sk
              , let stopCount = 256 - BSet.size bs
              , stopCount >= 1 && stopCount <= 4
              ] of
           [hit] -> Just hit
-          _ -> Nothing
+          _ -> case env.envScanWhileAsciiLut of
+            Nothing -> Nothing
+            Just scanLut ->
+              case [ (t, updR, \idxC -> scanLut idxC env.envEnd (BSet.asciiNibbleLo16 bs))
+                   | (t@(TargetCall nextKey updR), bs) <- grouped
+                   , nextKey == sk
+                   , BSet.isSubsetOf bs (BSet.range 0 127)
+                   , BSet.size bs >= 26
+                   , length (BSet.toRanges bs) >= 2
+                   ] of
+                [hit] -> Just hit
+                _ -> Nothing
 
       emitDispatchAt :: Code Q Int# -> Code Q Int# -> [(Target, ByteSet)] -> CGM (Code Q r)
       emitDispatchAt rAt iAt branches = do
@@ -843,13 +1219,13 @@ emitStateBodyNormal env sk curRC iC onFinish onCall onSkipCall onScanUInt = do
                 ]
 
   case mSelfLoop of
-    Just (selfT, updR, stopBytes) -> do
+    Just (selfT, updR, mkScan) -> do
       siName <- lift (newName "_si")
       let siC = unsafeCodeCoerce (pure (VarE siName))
           curRC' = if updR then siC else curRC
           remaining = [(t, bs) | (t, bs) <- grouped, t /= selfT]
       bodyC <- emitDispatchAt curRC' siC remaining
-      let scanC = env.envScanUntil iC env.envEnd stopBytes
+      let scanC = mkScan iC
       pure $
         unsafeCodeCoerce $ do
           scanE <- unTypeCode scanC
@@ -934,42 +1310,45 @@ emitNTFinish ::
   ContKind ->
   Code Q Int# ->
   Code Q Int# ->
-  CGM (Code Q (ParseRes# r))
+  CGM (Code Q ErasedRes)
 emitNTFinish env nid FusedNT{fntErrorId, fntProds, fntEps} cont startC endPosC =
-  case cont of
-    ContSkip -> do
-      entryFn <- ensureNTEntry env nid
-      pure $ callStateName entryFn [unTypeCode endPosC]
-    ContNone -> pure (emitEpsOrFail fntErrorId fntEps)
-    ContReject -> pure (emitEpsOrFail fntErrorId fntEps)
-    ContProd pIdx ->
-      case drop pIdx fntProds of
-        (FusedProd _ payload tailSeq : _) ->
-          let tokValC = emitPayload env payload (seqIgnoresInput tailSeq) startC endPosC
-           in emitNTSeq env tailSeq tokValC endPosC
-        [] -> error ("Hasp.Codegen.Fused: out-of-bounds prod index " <> show pIdx)
+  let rk = lookupNTRK env nid
+   in case cont of
+        ContSkip -> do
+          entryFn <- ensureNTEntry env nid
+          pure $ callStateName entryFn [unTypeCode endPosC]
+        ContNone -> pure (emitEpsOrFail rk fntErrorId fntEps)
+        ContReject -> pure (emitEpsOrFail rk fntErrorId fntEps)
+        ContProd pIdx ->
+          case drop pIdx fntProds of
+            (FusedProd _ payload tailSeq : _) ->
+              let tokValC = emitPayload env payload (seqIgnoresInput tailSeq) startC endPosC
+               in emitNTSeq env rk tailSeq tokValC endPosC
+            [] -> error ("Hasp.Codegen.Fused: out-of-bounds prod index " <> show pIdx)
  where
-  emitEpsOrFail errId = \case
-    Nothing -> failCode startC (intPrimCode errId)
-    Just epsAct -> okCode (applyStaged epsAct [||()||]) startC
+  emitEpsOrFail rk errId = \case
+    Nothing -> failCodeRK rk startC (intPrimCode errId)
+    Just epsAct -> okCodeRK rk (applyStaged epsAct [||()||]) startC
 
 emitNTScanUInt ::
   CGEnv s a ->
+  Int ->
   FusedNT StagedAct s r ->
   Int ->
   Code Q Int# ->
   Code Q Int# ->
-  CGM (Code Q (ParseRes# r))
-emitNTScanUInt env FusedNT{fntProds} pIdx bCode nextIC =
+  CGM (Code Q ErasedRes)
+emitNTScanUInt env nid FusedNT{fntProds} pIdx bCode nextIC =
   case drop pIdx fntProds of
     (FusedProd _ PayloadInt tailSeq : _) -> do
+      let rk = lookupNTRK env nid
       uvalName <- lift (newName "_uval")
       uendName <- lift (newName "_uend")
       let uvalC :: Code Q Int
           uvalC = [||I# $$(unsafeCodeCoerce (pure (VarE uvalName)))||]
           uendC :: Code Q Int#
           uendC = unsafeCodeCoerce (pure (VarE uendName))
-      bodyC <- emitNTSeq env tailSeq uvalC uendC
+      bodyC <- emitNTSeq env rk tailSeq uvalC uendC
       let scanC = env.envScanUInt [||subInt# $$bCode 48#||] nextIC env.envEnd
       pure $
         unsafeCodeCoerce $ do
@@ -986,29 +1365,32 @@ emitLoopFinish ::
   Code Q acc ->
   Code Q Int# ->
   Code Q Int# ->
-  CGM (Code Q (ParseRes# acc))
+  CGM (Code Q ErasedRes)
 emitLoopFinish env lid (FusedLoop _ stepAct prods _ _) cont accC startC endPosC =
-  case cont of
-    ContSkip -> do
-      entryFn <- ensureLoopEntry env lid
-      pure $ callStateName entryFn [unTypeCode accC, unTypeCode endPosC]
-    ContNone -> pure (okCode accC startC)
-    ContReject -> pure (okCode accC startC)
-    ContProd pIdx ->
-      case drop pIdx prods of
-        (FusedProd _ payload tailSeq : _) -> do
-          let tokValC = emitPayload env payload (seqIgnoresInput tailSeq) startC endPosC
-          seqC <- emitNTSeq env tailSeq tokValC endPosC
+  let loopRK = lookupLoopRK env lid
+   in case cont of
+        ContSkip -> do
           entryFn <- ensureLoopEntry env lid
-          pure $
-            matchRes
-              seqC
-              failCode
-              ( \itemC nextPosC ->
-                  let nextAccC = applyStaged stepAct [||($$accC, $$itemC)||]
-                   in [||let !_na = $$nextAccC in $$(callStateName entryFn [unTypeCode [||_na||], unTypeCode nextPosC])||]
-              )
-        [] -> error ("Hasp.Codegen.Fused: out-of-bounds loop prod index " <> show pIdx)
+          pure $ callStateName entryFn [unTypeCode accC, unTypeCode endPosC]
+        ContNone -> pure (okCodeRK loopRK accC startC)
+        ContReject -> pure (okCodeRK loopRK accC startC)
+        ContProd pIdx ->
+          case drop pIdx prods of
+            (FusedProd _ payload tailSeq : _) -> do
+              let tokValC = emitPayload env payload (seqIgnoresInput tailSeq) startC endPosC
+                  itemRK = seqRK env.envNTRKs env.envLoopRKs (payloadRK payload) tailSeq
+              seqC <- emitNTSeq env itemRK tailSeq tokValC endPosC
+              entryFn <- ensureLoopEntry env lid
+              pure $
+                matchResRK
+                  itemRK
+                  seqC
+                  (failCodeRK loopRK)
+                  ( \itemC nextPosC ->
+                      let nextAccC = applyStaged stepAct [||($$accC, $$itemC)||]
+                       in [||let !_na = $$nextAccC in $$(callStateName entryFn [unTypeCode [||_na||], unTypeCode nextPosC])||]
+                  )
+            [] -> error ("Hasp.Codegen.Fused: out-of-bounds loop prod index " <> show pIdx)
 
 emitLoopScanUInt ::
   CGEnv s a ->
@@ -1018,22 +1400,25 @@ emitLoopScanUInt ::
   Code Q acc ->
   Code Q Int# ->
   Code Q Int# ->
-  CGM (Code Q (ParseRes# acc))
+  CGM (Code Q ErasedRes)
 emitLoopScanUInt env lid (FusedLoop _ stepAct prods _ _) pIdx accC bCode nextIC =
   case drop pIdx prods of
     (FusedProd _ PayloadInt tailSeq : _) -> do
+      let loopRK = lookupLoopRK env lid
+          itemRK = seqRK env.envNTRKs env.envLoopRKs RKInt tailSeq
       uvalName <- lift (newName "_uval")
       uendName <- lift (newName "_uend")
       let uvalC :: Code Q Int
           uvalC = [||I# $$(unsafeCodeCoerce (pure (VarE uvalName)))||]
           uendC :: Code Q Int#
           uendC = unsafeCodeCoerce (pure (VarE uendName))
-      seqC <- emitNTSeq env tailSeq uvalC uendC
+      seqC <- emitNTSeq env itemRK tailSeq uvalC uendC
       entryFn <- ensureLoopEntry env lid
       let bodyC =
-            matchRes
+            matchResRK
+              itemRK
               seqC
-              failCode
+              (failCodeRK loopRK)
               ( \itemC nextPosC ->
                   let nextAccC = applyStaged stepAct [||($$accC, $$itemC)||]
                    in [||let !_na = $$nextAccC in $$(callStateName entryFn [unTypeCode [||_na||], unTypeCode nextPosC])||]
@@ -1066,29 +1451,54 @@ emitPayload env payload ignored startC endPosC
 -- | 100% typed 'NTSeq' codegen preserving @x@ and @r@ statically!
 emitNTSeq ::
   CGEnv s a ->
+  RetKind ->
   NTSeq StagedAct x r ->
   Code Q x ->
   Code Q Int# ->
-  CGM (Code Q (ParseRes# r))
-emitNTSeq env seq0 valC posC = case seq0 of
-  NTNil -> pure (okCode valC posC)
-  -- Tail-call optimization: `tok *>> nt` -> direct tail call
+  CGM (Code Q ErasedRes)
+emitNTSeq env targetRK seq0 valC posC = case seq0 of
+  NTNil -> pure (okCodeRK targetRK valC posC)
+  -- Tail-call optimization: `tok *>> nt` -> direct tail call when RetKinds match
   NTCons nid (NTMap SSnd NTNil) -> do
     ntFn <- ensureNTEntry env (unNTId nid)
-    pure $ callStateName ntFn [unTypeCode posC]
-  -- Tail-call optimization: `NTLoop lid NTNil` -> direct tail call
+    let childRK = lookupNTRK env (unNTId nid)
+        callC = callNT nid ntFn posC
+    if childRK == targetRK
+      then pure callC
+      else case targetRK of
+        RKUnit ->
+          pure $
+            matchResDiscardRK childRK callC (failCodeRK RKUnit) $ \pC ->
+              okCodeRK RKUnit [||()||] pC
+        _ ->
+          pure $
+            matchResRK childRK callC (failCodeRK targetRK) $ \xC pC ->
+              okCodeRK targetRK xC pC
+  -- Tail-call optimization: `NTLoop lid NTNil` -> direct tail call when RetKinds match
   NTLoop lid NTNil -> do
     loopFn <- ensureLoopEntry env (unLoopId lid)
-    pure $ callStateName loopFn [unTypeCode valC, unTypeCode posC]
+    let loopRK = lookupLoopRK env (unLoopId lid)
+        callC = callLoop lid loopFn valC posC
+    if loopRK == targetRK
+      then pure callC
+      else case targetRK of
+        RKUnit ->
+          pure $
+            matchResDiscardRK loopRK callC (failCodeRK RKUnit) $ \pC ->
+              okCodeRK RKUnit [||()||] pC
+        _ ->
+          pure $
+            matchResRK loopRK callC (failCodeRK targetRK) $ \aC pC ->
+              okCodeRK targetRK aC pC
   -- Discard incoming value immediately when followed by SSnd (zero tuple!)
   NTCons nid (NTMap SSnd rest) -> do
     ntFn <- ensureNTEntry env (unNTId nid)
-    let callC = callNT nid ntFn posC
-    pure . matchRes callC failCode =<< do
-      -- Emit continuation parameterized by child result and position
+    let childRK = lookupNTRK env (unNTId nid)
+        callC = callNT nid ntFn posC
+    pure . matchResRK childRK callC (failCodeRK targetRK) =<< do
       xName <- lift (newName "_x")
       pName <- lift (newName "_p")
-      contC <- emitNTSeq env rest (unsafeCodeCoerce (pure (VarE xName))) (unsafeCodeCoerce (pure (VarE pName)))
+      contC <- emitNTSeq env targetRK rest (unsafeCodeCoerce (pure (VarE xName))) (unsafeCodeCoerce (pure (VarE pName)))
       pure $ \xC pC ->
         unsafeCodeCoerce $ do
           xE <- unTypeCode xC
@@ -1098,46 +1508,49 @@ emitNTSeq env seq0 valC posC = case seq0 of
   -- Discard child result immediately when followed by SFst (e.g. `p <<* tok RP`)
   NTCons nid (NTMap SFst rest) -> do
     ntFn <- ensureNTEntry env (unNTId nid)
-    let callC = callNT nid ntFn posC
+    let childRK = lookupNTRK env (unNTId nid)
+        callC = callNT nid ntFn posC
     pName <- lift (newName "_p")
-    contC <- emitNTSeq env rest valC (unsafeCodeCoerce (pure (VarE pName)))
+    contC <- emitNTSeq env targetRK rest valC (unsafeCodeCoerce (pure (VarE pName)))
     pure $
-      matchResDiscard callC failCode $ \pC ->
+      matchResDiscardRK childRK callC (failCodeRK targetRK) $ \pC ->
         unsafeCodeCoerce $ do
           pE <- unTypeCode pC
           cE <- unTypeCode contC
           pure $ LetE [ValD (VarP pName) (NormalB pE) []] cE
   NTCons nid rest -> do
     ntFn <- ensureNTEntry env (unNTId nid)
-    let callC = callNT nid ntFn posC
+    let childRK = lookupNTRK env (unNTId nid)
+        callC = callNT nid ntFn posC
     xName <- lift (newName "_x")
     pName <- lift (newName "_p")
-    contC <- emitNTSeq env rest [||($$valC, $$(unsafeCodeCoerce (pure (VarE xName))))||] (unsafeCodeCoerce (pure (VarE pName)))
+    contC <- emitNTSeq env targetRK rest [||($$valC, $$(unsafeCodeCoerce (pure (VarE xName))))||] (unsafeCodeCoerce (pure (VarE pName)))
     pure $
-      matchRes callC failCode $ \xC pC ->
+      matchResRK childRK callC (failCodeRK targetRK) $ \xC pC ->
         unsafeCodeCoerce $ do
           xE <- unTypeCode xC
           pE <- unTypeCode pC
           cE <- unTypeCode contC
           pure $ LetE [ValD (VarP xName) (NormalB xE) [], ValD (VarP pName) (NormalB pE) []] cE
   NTMap act rest ->
-    emitNTSeq env rest (applyStaged act valC) posC
+    emitNTSeq env targetRK rest (applyStaged act valC) posC
   NTLoop lid rest -> do
     loopFn <- ensureLoopEntry env (unLoopId lid)
-    let callC = callLoop lid loopFn valC posC
+    let loopRK = lookupLoopRK env (unLoopId lid)
+        callC = callLoop lid loopFn valC posC
     accName <- lift (newName "_accRes")
     pName <- lift (newName "_p")
-    contC <- emitNTSeq env rest (unsafeCodeCoerce (pure (VarE accName))) (unsafeCodeCoerce (pure (VarE pName)))
+    contC <- emitNTSeq env targetRK rest (unsafeCodeCoerce (pure (VarE accName))) (unsafeCodeCoerce (pure (VarE pName)))
     pure $
-      matchRes callC failCode $ \aC pC ->
+      matchResRK loopRK callC (failCodeRK targetRK) $ \aC pC ->
         unsafeCodeCoerce $ do
           aE <- unTypeCode aC
           pE <- unTypeCode pC
           cE <- unTypeCode contC
           pure $ LetE [ValD (VarP accName) (NormalB aE) [], ValD (VarP pName) (NormalB pE) []] cE
  where
-  callNT :: NTId y -> Name -> Code Q Int# -> Code Q (ParseRes# y)
+  callNT :: NTId y -> Name -> Code Q Int# -> Code Q ErasedRes
   callNT _ fn p = callStateName fn [unTypeCode p]
 
-  callLoop :: LoopId y -> Name -> Code Q y -> Code Q Int# -> Code Q (ParseRes# y)
+  callLoop :: LoopId y -> Name -> Code Q y -> Code Q Int# -> Code Q ErasedRes
   callLoop _ fn v p = callStateName fn [unTypeCode v, unTypeCode p]

@@ -1,12 +1,19 @@
+{-# LANGUAGE FlexibleInstances #-}
+{-# LANGUAGE GADTs #-}
 {-# LANGUAGE TemplateHaskellQuotes #-}
 
 module Hasp.Action (
   Action (..),
+  RetRep (..),
+  KnownRetRep (..),
   StagedAct (..),
   stagedConst,
+  stagedConstRaw,
   stagedFn,
+  stagedFnRaw,
   stagedFn2,
   stagedFn3,
+  stagedOutRep,
   ignoresInput,
   applyStaged,
   toStagedCode,
@@ -72,6 +79,32 @@ instance Action (->) where
   actZero = const 0
   actCountStep (!n, _) = n + 1
 
+-- | Compile-time witness of specialized unboxed parser return representations.
+-- Allows fused codegen to emit 2- or 3-register unboxed tuples (@(# Int#, Int# #)@
+-- for @()@ and @(# Int#, Int#, Int# #)@ for @Int@/@Bool@) instead of boxing
+-- values across recursive parser calls.
+data RetRep (a :: Type) where
+  RepUnit :: RetRep ()
+  RepInt :: RetRep Int
+  RepBool :: RetRep Bool
+  RepBoxed :: RetRep a
+
+-- | Automatic compile-time classification for staged semantic action outputs.
+class KnownRetRep (a :: Type) where
+  retRep :: RetRep a
+
+instance {-# OVERLAPPING #-} KnownRetRep () where
+  retRep = RepUnit
+
+instance {-# OVERLAPPING #-} KnownRetRep Int where
+  retRep = RepInt
+
+instance {-# OVERLAPPING #-} KnownRetRep Bool where
+  retRep = RepBool
+
+instance {-# OVERLAPPABLE #-} KnownRetRep a where
+  retRep = RepBoxed
+
 {- | Symbolic staged semantic action over typed Template Haskell 'Code'.
 Retaining algebraic structure enables compile-time simplification (e.g.
 eliminating identity/projection/constant wrappers) and static dead-payload
@@ -79,8 +112,8 @@ detection via 'ignoresInput'.
 -}
 data StagedAct :: Type -> Type -> Type where
   SId :: StagedAct a a
-  SConst :: Code Q b -> StagedAct a b
-  SFn :: Code Q (a -> b) -> StagedAct a b
+  SConst :: !(RetRep b) -> Code Q b -> StagedAct a b
+  SFn :: !(RetRep b) -> Code Q (a -> b) -> StagedAct a b
   SComp :: StagedAct b c -> StagedAct a b -> StagedAct a c
   SFst :: StagedAct (a, b) a
   SSnd :: StagedAct (a, b) b
@@ -93,23 +126,37 @@ data StagedAct :: Type -> Type -> Type where
   SUncurryAp :: StagedAct (a -> b, a) b
 
 -- | Smart constructors for 'StagedAct'.
-stagedConst :: Code Q a -> StagedAct () a
-stagedConst = SConst
+stagedConst :: (KnownRetRep a) => Code Q a -> StagedAct () a
+stagedConst = SConst retRep
 
-stagedFn :: Code Q (a -> b) -> StagedAct a b
-stagedFn = SFn
+stagedConstRaw :: Code Q a -> StagedAct () a
+stagedConstRaw = SConst RepBoxed
 
-stagedFn2 :: Code Q (a -> b -> c) -> StagedAct (a, b) c
-stagedFn2 f = SFn [||\(a, b) -> $$f a b||]
+stagedFn :: (KnownRetRep b) => Code Q (a -> b) -> StagedAct a b
+stagedFn = SFn retRep
 
-stagedFn3 :: Code Q (a -> b -> c -> d) -> StagedAct ((a, b), c) d
-stagedFn3 f = SFn [||\((a, b), c) -> $$f a b c||]
+stagedFnRaw :: Code Q (a -> b) -> StagedAct a b
+stagedFnRaw = SFn RepBoxed
+
+stagedFn2 :: (KnownRetRep c) => Code Q (a -> b -> c) -> StagedAct (a, b) c
+stagedFn2 f = SFn retRep [||\(a, b) -> $$f a b||]
+
+stagedFn3 :: (KnownRetRep d) => Code Q (a -> b -> c -> d) -> StagedAct ((a, b), c) d
+stagedFn3 f = SFn retRep [||\((a, b), c) -> $$f a b c||]
+
+-- | Recover the statically known output representation of a 'StagedAct', if any.
+stagedOutRep :: StagedAct a b -> RetRep b
+stagedOutRep = \case
+  SConst rep _ -> rep
+  SFn rep _ -> rep
+  SComp g _ -> stagedOutRep g
+  _ -> RepBoxed
 
 -- | Returns 'True' when the action statically ignores its input value
 -- (allowing fused codegen to skip slicing or tracking token bounds).
 ignoresInput :: StagedAct a b -> Bool
 ignoresInput = \case
-  SConst _ -> True
+  SConst _ _ -> True
   SComp g f -> ignoresInput g || ignoresInput f
   SPair f g -> ignoresInput f && ignoresInput g
   _ -> False
@@ -119,7 +166,7 @@ instance Action StagedAct where
 
   actComp SId f = f
   actComp f SId = f
-  actComp (SConst c) _ = SConst c
+  actComp (SConst rep c) _ = SConst rep c
   actComp SFst (SPair f _) = f
   actComp SSnd (SPair _ g) = g
   actComp SFst (SFirst f) = actComp f SFst
@@ -129,10 +176,10 @@ instance Action StagedAct where
   actComp SSwap SSwap = SId
   actComp g f = SComp g f
 
-  actConst (SConst c) = SConst c
-  actConst f = SConst [||$$(toStagedCode f) ()||]
+  actConst (SConst rep c) = SConst rep c
+  actConst f = SConst (stagedOutRep f) [||$$(toStagedCode f) ()||]
 
-  actUnit = SConst [||()||]
+  actUnit = SConst RepUnit [||()||]
   actFst = SFst
   actSnd = SSnd
   actPair = SPair
@@ -145,22 +192,23 @@ instance Action StagedAct where
   actSwap = SSwap
   actUncurryAp = SUncurryAp
 
-  actNothing = SConst [||Nothing||]
-  actJust = SFn [||Just||]
-  actNil = SConst [||[]||]
-  actCons = SFn [||\(x, xs) -> x : xs||]
-  actFlip = SFn [||flip||]
+  actNothing = SConst RepBoxed [||Nothing||]
+  actJust = SFn RepBoxed [||Just||]
+  actNil = SConst RepBoxed [||[]||]
+  actCons = SFn RepBoxed [||\(x, xs) -> x : xs||]
+  actFlip = SFn RepBoxed [||flip||]
   actMaybeAp =
     SFn
+      RepBoxed
       [||
       \(x, mf) -> case mf of
         Nothing -> x
         Just f -> f x
       ||]
-  actChainLStep = SFn [||\(acc, (op, y)) -> op acc y||]
-  actIgnore = SConst [||()||]
-  actZero = SConst [||0 :: Int||]
-  actCountStep = SFn [||\(!n, _) -> n + 1||]
+  actChainLStep = SFn RepBoxed [||\(acc, (op, y)) -> op acc y||]
+  actIgnore = SConst RepUnit [||()||]
+  actZero = SConst RepInt [||0 :: Int||]
+  actCountStep = SFn RepInt [||\(!n, _) -> n + 1||]
 
 {- | Apply a 'StagedAct' to a stage-2 variable or cheap expression.
 When the input may be duplicated (e.g. 'SPair'), it binds the input once via
@@ -169,8 +217,8 @@ a @let@ expression to avoid work duplication.
 applyStaged :: StagedAct a b -> Code Q a -> Code Q b
 applyStaged act x = case act of
   SId -> x
-  SConst c -> c
-  SFn f -> [||$$f $$x||]
+  SConst _ c -> c
+  SFn _ f -> [||$$f $$x||]
   SComp g f -> applyStaged g (applyStaged f x)
   SFst -> [||fst $$x||]
   SSnd -> [||snd $$x||]
@@ -186,6 +234,6 @@ applyStaged act x = case act of
 toStagedCode :: StagedAct a b -> Code Q (a -> b)
 toStagedCode = \case
   SId -> [||id||]
-  SConst c -> [||\_ -> $$c||]
-  SFn f -> f
+  SConst _ c -> [||\_ -> $$c||]
+  SFn _ f -> f
   act -> [||\x -> $$(applyStaged act [||x||])||]
