@@ -1,63 +1,110 @@
-module Hasp.Combinators where
+module Hasp.Combinators (
+  option,
+  between,
+  star,
+  many,
+  some,
+  many1,
+  sepBy1,
+  sepBy,
+  charset,
+  choice,
+  count,
+  skipMany,
+  skipSome,
+  countMany,
+  chainr1,
+  chainrA,
+  chainrC,
+  chainr,
+  chainl1,
+  chainlA,
+  chainlC,
+  chainl,
+) where
 
-import Control.Applicative hiding ((<|>))
+import Hasp.Action (Action (..), stagedConst)
 import Hasp.Hoas
+import Language.Haskell.TH (Code, Q)
 import Prelude hiding (seq)
 
-option :: Hoas t a -> Hoas t (Maybe a)
-option p = Just <$> p <|> eps Nothing
+option :: (Action arr) => Hoas arr t a -> Hoas arr t (Maybe a)
+option p = mapA actJust p <|> epsA actNothing
 
-between :: Hoas t a -> Hoas t b -> Hoas t c -> Hoas t c
-between open close p = open *> p <* close
+between :: (Action arr) => Hoas arr t o -> Hoas arr t c -> Hoas arr t a -> Hoas arr t a
+between open close p = open *>> p <<* close
 
-star :: Hoas t a -> Hoas t [a]
-star p = fix $
-  \rest -> eps [] <|> (:) <$> p <*> rest
+star :: (Action arr) => Hoas arr t a -> Hoas arr t [a]
+star p = fix $ \rest ->
+  epsA actNil <|> mapA actCons (seq p rest)
 
-sepBy1 :: Hoas t a -> Hoas t sep -> Hoas t [a]
-sepBy1 p sep = (:) <$> p <*> star (sep *> p)
-
-sepBy :: Hoas t a -> Hoas t sep -> Hoas t [a]
-sepBy p sep = eps [] <|> sepBy1 p sep
-
-charset :: [t a] -> Hoas t a
-charset l = asum (tok <$> l)
-
--- TODO: Note order of fold
--- Or, it shouldn't really matter due to unambiguity
-choice :: [Hoas t a] -> Hoas t a
-choice = asum
-
-count :: Int -> Hoas t a -> Hoas t [a]
-count n p
-  | n <= 0 = eps []
-  | otherwise = (:) <$> p <*> count (n - 1) p
-
-many :: Hoas t a -> Hoas t [a]
+many :: (Action arr) => Hoas arr t a -> Hoas arr t [a]
 many = star
 
-some :: Hoas t a -> Hoas t [a]
-some p = (:) <$> p <*> star p
+-- | One or more occurrences of @p@, sharing @p@ internally so it is not duplicated.
+some :: (Action arr) => Hoas arr t a -> Hoas arr t [a]
+some p = share p $ \p' -> mapA actCons (seq p' (star p'))
 
-many1 :: Hoas t a -> Hoas t [a]
-many1 p = (:) <$> p <*> star p
+many1 :: (Action arr) => Hoas arr t a -> Hoas arr t [a]
+many1 = some
 
-chainr1 :: Hoas t a -> Hoas t (a -> a -> a) -> Hoas t a
-chainr1 a op = fix $
-  \p ->
-    let rest = option $ (flip <$> op) <*> p
-     in f <$> a <*> rest
+sepBy1 :: (Action arr) => Hoas arr t a -> Hoas arr t sep -> Hoas arr t [a]
+sepBy1 p sep = share p $ \p' -> mapA actCons (seq p' (star (sep *>> p')))
+
+sepBy :: (Action arr) => Hoas arr t a -> Hoas arr t sep -> Hoas arr t [a]
+sepBy p sep = epsA actNil <|> sepBy1 p sep
+
+charset :: [t a] -> Hoas arr t a
+charset = choice . fmap tok
+
+choice :: [Hoas arr t a] -> Hoas arr t a
+choice = foldr alt bot
+
+count :: (Action arr) => Int -> Hoas arr t a -> Hoas arr t [a]
+count n p
+  | n <= 0 = epsA actNil
+  | n == 1 = mapA (actComp actCons (actPair actId (actConst actNil))) p
+  | otherwise = share p $ \p' -> go n p'
  where
-  f x Nothing = x
-  f x (Just g) = g x
+  go k q
+    | k <= 0 = epsA actNil
+    | otherwise = mapA actCons (seq q (go (k - 1) q))
 
-chainr :: Hoas t a -> Hoas t (a -> a -> a) -> a -> Hoas t a
-chainr a op def = chainr1 a op <|> eps def
+-- | Zero or more occurrences, discarding results in O(1) stack & heap.
+skipMany :: (Action arr) => Hoas arr t a -> Hoas arr t ()
+skipMany = foldLA actIgnore actId
 
-chainl1 :: Hoas t a -> Hoas t (a -> a -> a) -> Hoas t a
-chainl1 a op = reassoc <$> a <*> star (seq op a)
- where
-  reassoc = foldl (\acc (f, y) -> acc `f` y)
+-- | One or more occurrences, discarding results in O(1) stack & heap.
+skipSome :: (Action arr) => Hoas arr t a -> Hoas arr t ()
+skipSome p = share p $ \p' -> foldL1A actIgnore (mapA actUnit p') p'
 
-chainl :: Hoas t a -> Hoas t (a -> a -> a) -> a -> Hoas t a
-chainl a op def = chainl1 a op <|> eps def
+-- | Count zero or more occurrences in an O(1)-stack strict accumulator loop.
+countMany :: (Action arr) => Hoas arr t a -> Hoas arr t Int
+countMany = foldLA actCountStep actZero
+
+chainr1 :: (Action arr) => Hoas arr t a -> Hoas arr t (a -> a -> a) -> Hoas arr t a
+chainr1 a op = fix $ \p ->
+  let rest = option (mapA actUncurryAp (seq (mapA actFlip op) p))
+   in mapA actMaybeAp (seq a rest)
+
+chainrA :: (Action arr) => Hoas arr t a -> Hoas arr t (a -> a -> a) -> arr () a -> Hoas arr t a
+chainrA a op def = chainr1 a op <|> epsA def
+
+chainrC :: StagedGrammar t a -> StagedGrammar t (a -> a -> a) -> Code Q a -> StagedGrammar t a
+chainrC a op def = chainrA a op (stagedConst def)
+
+chainr :: UnstagedGrammar t a -> UnstagedGrammar t (a -> a -> a) -> a -> UnstagedGrammar t a
+chainr a op def = chainrA a op (const def)
+
+-- | Left-associative infix chain compiled via 'FoldL1' (O(1) stack, no intermediate list).
+chainl1 :: (Action arr) => Hoas arr t a -> Hoas arr t (a -> a -> a) -> Hoas arr t a
+chainl1 a op = share a $ \a' -> foldL1A actChainLStep a' (seq op a')
+
+chainlA :: (Action arr) => Hoas arr t a -> Hoas arr t (a -> a -> a) -> arr () a -> Hoas arr t a
+chainlA a op def = chainl1 a op <|> epsA def
+
+chainlC :: StagedGrammar t a -> StagedGrammar t (a -> a -> a) -> Code Q a -> StagedGrammar t a
+chainlC a op def = chainlA a op (stagedConst def)
+
+chainl :: UnstagedGrammar t a -> UnstagedGrammar t (a -> a -> a) -> a -> UnstagedGrammar t a
+chainl a op def = chainlA a op (const def)
