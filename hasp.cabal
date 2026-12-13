@@ -56,6 +56,7 @@ library
     Hasp.Examples.LexStream
     Hasp.Examples.Parsers
     Hasp.Examples.Sexp
+    Hasp.Fusion
     Hasp.Grammar
     Hasp.Hoas
     Hasp.Lexer
@@ -96,6 +97,7 @@ test-suite test
     CheckParsers
     DGNFTests
     ErrorTests
+    FusionTests
     ParsingTests
     PropertyTests
     RegexLexerTests

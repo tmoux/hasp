@@ -405,13 +405,18 @@ substNTDef ::
   NTDef arr t r
 substNTDef nts boundSet def =
   let (extraTerms, keptVars, extraEps) = expandVars nts boundSet def.ntVars
+      inheritedLabel = case (def.ntLabel, def.ntTerms, def.ntVars) of
+        (Nothing, [], [VarProd alpha _])
+          | unNTId alpha `IS.member` boundSet -> (lookupNT alpha nts).ntLabel
+        _ -> def.ntLabel
       mergedEps = case (def.ntEps, extraEps) of
         (Just e, Nothing) -> Just e
         (Nothing, Just e) -> Just e
         (Nothing, Nothing) -> Nothing
         (Just _, Just _) -> error "Hasp.DGNF.substNTDef: impossible duplicate epsilon during fix substitution"
    in def
-        { ntTerms = def.ntTerms <> extraTerms
+        { ntLabel = inheritedLabel
+        , ntTerms = def.ntTerms <> extraTerms
         , ntVars = keptVars
         , ntEps = mergedEps
         }
