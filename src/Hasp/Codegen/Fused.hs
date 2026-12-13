@@ -22,7 +22,7 @@ import Data.List (maximumBy, partition, sortOn)
 import qualified Data.Map.Strict as M
 import Data.Ord (comparing)
 import Data.Word (Word8)
-import GHC.Exts (Int (..), Int#, RuntimeRep, TYPE)
+import GHC.Exts (Addr#, Int (..), Int#, RuntimeRep, TYPE)
 import Hasp.Action (StagedAct (..), applyStaged, ignoresInput)
 import Hasp.Backend (InputBackend (..))
 import Hasp.DGNF (LoopId, NTId, NTSeq (..), unLoopId, unNTId)
@@ -39,7 +39,7 @@ import Hasp.Fusion (
 import Hasp.Regex (Regex (..), charClassesMany, deriv, nullable)
 import Hasp.Regex.ByteSet (ByteSet)
 import qualified Hasp.Regex.ByteSet as BSet
-import Hasp.Runtime (ParseRes#, addInt#, buildErrorTable, eqInt#, geInt#, inRange#, subInt#)
+import Hasp.Runtime (ParseRes#, addInt#, buildErrorTable, eqInt#, failDummy, geInt#, inRange#, isAsciiAlpha#, lutLookup#, subInt#)
 import Language.Haskell.TH (
   Body (..),
   Clause (..),
@@ -70,10 +70,10 @@ intPrimCode :: Int -> Code Q Int#
 intPrimCode n = unsafeCodeCoerce (pure (LitE (IntPrimL (fromIntegral n))))
 
 okCode :: Code Q a -> Code Q Int# -> Code Q (ParseRes# a)
-okCode val pos = [||let !_v = $$val in (# | (# _v, $$pos #) #)||]
+okCode val pos = [||let !_v = $$val in (# 0#, $$pos, _v #)||]
 
 failCode :: Code Q Int# -> Code Q Int# -> Code Q (ParseRes# a)
-failCode off errId = [||(# (# $$off, $$errId #) | #)||]
+failCode off errId = [||(# addInt# $$errId 1#, $$off, failDummy #)||]
 
 -- | Typed pattern match on @ParseRes# a@ returning @ParseRes# b@.
 matchRes ::
@@ -84,8 +84,10 @@ matchRes ::
 matchRes res onFail onOk =
   [||
   case $$res of
-    (# (# _fo, _fe #) | #) -> $$(onFail [||_fo||] [||_fe||])
-    (# | (# _x, _p #) #) -> $$(onOk [||_x||] [||_p||])
+    (# _fe, _fp, _x #) ->
+      case _fe of
+        0# -> $$(onOk [||_x||] [||_fp||])
+        _ -> $$(onFail [||_fp||] [||subInt# _fe 1#||])
   ||]
 
 -- | Typed pattern match on @ParseRes# a@ discarding the parsed value (for @SFst@).
@@ -97,8 +99,10 @@ matchResDiscard ::
 matchResDiscard res onFail onOk =
   [||
   case $$res of
-    (# (# _fo, _fe #) | #) -> $$(onFail [||_fo||] [||_fe||])
-    (# | (# _, _p #) #) -> $$(onOk [||_p||])
+    (# _fe, _fp, _ #) ->
+      case _fe of
+        0# -> $$(onOk [||_fp||])
+        _ -> $$(onFail [||_fp||] [||subInt# _fe 1#||])
   ||]
 
 -- | Typed pattern match on @ParseRes# a@ returning a boxed result @b :: Type@.
@@ -110,8 +114,10 @@ matchResBoxed ::
 matchResBoxed res onFail onOk =
   [||
   case $$res of
-    (# (# _fo, _fe #) | #) -> $$(onFail [||_fo||] [||_fe||])
-    (# | (# _x, _p #) #) -> $$(onOk [||_x||] [||_p||])
+    (# _fe, _fp, _x #) ->
+      case _fe of
+        0# -> $$(onOk [||_x||] [||_fp||])
+        _ -> $$(onFail [||_fp||] [||subInt# _fe 1#||])
   ||]
 
 -- ---------------------------------------------------------------------------
@@ -184,9 +190,37 @@ emitRangeBranch ::
   (ByteSet, Code Q r) ->
   Code Q r ->
   Code Q r
-emitRangeBranch bCode (bs, branchCode) fallbackCode =
-  foldr checkRange fallbackCode (BSet.toRanges bs)
+emitRangeBranch bCode (bs, branchCode) fallbackCode
+  | ranges == [(65, 90), (97, 122)] =
+      unsafeCodeCoerce $ do
+        cond <- unTypeCode [||isAsciiAlpha# $$bCode||]
+        brE <- unTypeCode branchCode
+        nxE <- unTypeCode fallbackCode
+        pure $
+          CaseE
+            cond
+            [ Match (LitP (IntPrimL 1)) (NormalB brE) []
+            , Match WildP (NormalB nxE) []
+            ]
+  | length ranges >= 3 =
+      unsafeCodeCoerce $ do
+        let lutBytes :: [Word8]
+            lutBytes = [if BSet.member w bs then 1 else 0 | w <- [0 .. 255]]
+            lutAddrC :: Code Q Addr#
+            lutAddrC = unsafeCodeCoerce (pure (LitE (StringPrimL lutBytes)))
+        cond <- unTypeCode [||lutLookup# $$lutAddrC $$bCode||]
+        brE <- unTypeCode branchCode
+        nxE <- unTypeCode fallbackCode
+        pure $
+          CaseE
+            cond
+            [ Match (LitP (IntPrimL 1)) (NormalB brE) []
+            , Match WildP (NormalB nxE) []
+            ]
+  | otherwise =
+      foldr checkRange fallbackCode ranges
  where
+  ranges = BSet.toRanges bs
   checkRange :: (Word8, Word8) -> Code Q r -> Code Q r
   checkRange (lo, hi) nextCode
     | lo == hi =
@@ -255,6 +289,8 @@ data CGEnv s a = CGEnv
   , envSlice :: Code Q Int# -> Code Q Int# -> Code Q s
   , envParseInt :: Code Q Int# -> Code Q Int# -> Code Q Int
   , envScanUInt :: Code Q Int# -> Code Q Int# -> Code Q Int# -> Code Q (# Int#, Int# #)
+  , envScanUntil :: Code Q Int# -> Code Q Int# -> [Word8] -> Code Q Int#
+  , envMatchLit :: Code Q Int# -> Code Q Int# -> [Word8] -> Code Q Int#
   , envGrammar :: FusedGrammar StagedAct s a
   }
 
@@ -340,6 +376,8 @@ generateFusedParserWithName InputBackend{..} srcName fg =
                         , envSlice = backendSlice ownerCode
                         , envParseInt = backendParseInt bufCode
                         , envScanUInt = backendScanUInt bufCode
+                        , envScanUntil = backendScanUntil bufCode
+                        , envMatchLit = backendMatchLit bufCode
                         , envGrammar = fg
                         }
                 (startFn, mSkipFn, decls) <- flip evalStateT (CGState M.empty [] 0) $ do
@@ -412,6 +450,8 @@ generateFusedPrefixParserWithName InputBackend{..} srcName fg =
                         , envSlice = backendSlice ownerCode
                         , envParseInt = backendParseInt bufCode
                         , envScanUInt = backendScanUInt bufCode
+                        , envScanUntil = backendScanUntil bufCode
+                        , envMatchLit = backendMatchLit bufCode
                         , envGrammar = fg
                         }
                 (startFn, decls) <- flip evalStateT (CGState M.empty [] 0) $ do
@@ -449,6 +489,8 @@ countFusedStates InputBackend{..} fg = do
           , envSlice = backendSlice ownerCode
           , envParseInt = backendParseInt bufCode
           , envScanUInt = backendScanUInt bufCode
+          , envScanUntil = backendScanUntil bufCode
+          , envMatchLit = backendMatchLit bufCode
           , envGrammar = fg
           }
   flip evalStateT (CGState M.empty [] 0) $ do
@@ -653,6 +695,19 @@ ensureState env sk = do
       pure fnName
 
 -- | Fully typed state body generator parameterized over finish, call, skip, and scanUInt builders.
+extractLiteralPrefix :: Regex -> ([Word8], Regex)
+extractLiteralPrefix = go 0 []
+ where
+  go :: Int -> [Word8] -> Regex -> ([Word8], Regex)
+  go 8 acc r = (reverse acc, r)
+  go _ acc (RSet bs) = case BSet.toList bs of
+    [b] -> (reverse (b : acc), REps)
+    _ -> (reverse acc, RSet bs)
+  go n acc (RSeq (RSet bs) rest) = case BSet.toList bs of
+    [b] -> go (n + 1) (b : acc) rest
+    _ -> (reverse acc, RSeq (RSet bs) rest)
+  go _ acc r = (reverse acc, r)
+
 emitStateBody ::
   forall s a (repR :: RuntimeRep) (r :: TYPE repR).
   CGEnv s a ->
@@ -665,9 +720,67 @@ emitStateBody ::
   (Int -> Code Q Int# -> Code Q Int# -> CGM (Code Q r)) ->
   CGM (Code Q r)
 emitStateBody env sk curRC iC onFinish onCall onSkipCall onScanUInt = do
-  let nextIC = [||addInt# $$iC 1#||]
-  eofC <- onFinish sk.skCont curRC
+  let mFastLit = case sk.skActive of
+        [(pIdx, r)]
+          | sk.skSkip == RBot
+              && sk.skReject == RBot
+              && not (nullable r) ->
+              case extractLiteralPrefix r of
+                (pfx, rest) | length pfx >= 2 -> Just (pIdx, pfx, rest)
+                _ -> Nothing
+        _ -> Nothing
+  case mFastLit of
+    Just (pIdx, pfx, rest) -> do
+      let k = length pfx
+          afterI = [||addInt# $$iC $$(intPrimCode k)||]
+      failC <- onFinish sk.skCont curRC
+      okC <- case rest of
+        REps -> onFinish (ContProd pIdx) afterI
+        _ ->
+          let (cont', updR) =
+                if nullable rest
+                  then (ContProd pIdx, True)
+                  else (sk.skCont, False)
+              rAfter = if updR then afterI else curRC
+           in if not (hasNextStep [(pIdx, rest)] RBot RBot)
+                then onFinish cont' rAfter
+                else
+                  onCall
+                    StateKey
+                      { skOwner = sk.skOwner
+                      , skActive = [(pIdx, rest)]
+                      , skSkip = RBot
+                      , skReject = RBot
+                      , skCont = cont'
+                      , skIsEntry = False
+                      }
+                    rAfter
+                    afterI
+      pure $
+        unsafeCodeCoerce $ do
+          condE <- unTypeCode (env.envMatchLit iC env.envEnd pfx)
+          okE <- unTypeCode okC
+          failE <- unTypeCode failC
+          pure $
+            CaseE
+              condE
+              [ Match (LitP (IntPrimL 1)) (NormalB okE) []
+              , Match WildP (NormalB failE) []
+              ]
+    Nothing -> emitStateBodyNormal env sk curRC iC onFinish onCall onSkipCall onScanUInt
 
+emitStateBodyNormal ::
+  forall s a (repR :: RuntimeRep) (r :: TYPE repR).
+  CGEnv s a ->
+  StateKey ->
+  Code Q Int# -> -- curR#
+  Code Q Int# -> -- i#
+  (ContKind -> Code Q Int# -> CGM (Code Q r)) ->
+  (StateKey -> Code Q Int# -> Code Q Int# -> CGM (Code Q r)) ->
+  (Regex -> Code Q Int# -> Code Q Int# -> CGM (Code Q r)) ->
+  (Int -> Code Q Int# -> Code Q Int# -> CGM (Code Q r)) ->
+  CGM (Code Q r)
+emitStateBodyNormal env sk curRC iC onFinish onCall onSkipCall onScanUInt = do
   let allRs =
         map snd sk.skActive
           <> [sk.skSkip | sk.skSkip /= RBot]
@@ -676,44 +789,74 @@ emitStateBody env sk curRC iC onFinish onCall onSkipCall onScanUInt = do
       classTargets = map (classifyClass env sk) classes
       grouped = M.toList $ M.fromListWith BSet.union [(t, cls) | (cls, t) <- classTargets]
 
-      emitT :: Code Q Int# -> Target -> CGM (Code Q r)
-      emitT bCode = \case
-        TargetFinish -> pure eofC
-        TargetInlineFinish newCont updR -> onFinish newCont (if updR then nextIC else curRC)
-        TargetCall nextKey updR -> onCall nextKey (if updR then nextIC else curRC) nextIC
-        TargetSkipCall skipR' updR -> onSkipCall skipR' (if updR then nextIC else curRC) nextIC
-        TargetScanUInt pIdx -> onScanUInt pIdx bCode nextIC
+      -- Detect a high-coverage direct self-loop (1..4 stop bytes) for 64-bit SWAR scanning.
+      mSelfLoop :: Maybe (Target, Bool, [Word8])
+      mSelfLoop =
+        case [ (t, updR, BSet.toList (BSet.complement bs))
+             | (t@(TargetCall nextKey updR), bs) <- grouped
+             , nextKey == sk
+             , let stopCount = 256 - BSet.size bs
+             , stopCount >= 1 && stopCount <= 4
+             ] of
+          [hit] -> Just hit
+          _ -> Nothing
 
-  dispatchC <- case grouped of
-    [] -> pure eofC
-    [(singleTarget, _)] -> emitT (env.envReadByte iC) singleTarget
-    _ -> do
-      let score (t, bs) = (BSet.size bs, t == TargetFinish)
-          (defaultTarget, _) = maximumBy (comparing score) grouped
-          explicitBranches =
-            sortOn (\(_, bs) -> BSet.firstByte bs)
-              [(t, bs) | (t, bs) <- grouped, t /= defaultTarget]
-      bName <- lift (newName "_b")
-      let bCode = unsafeCodeCoerce (pure (VarE bName))
-      defaultC <- emitT bCode defaultTarget
-      branchCodes <- mapM (\(t, bs) -> (bs,) <$> emitT bCode t) explicitBranches
+      emitDispatchAt :: Code Q Int# -> Code Q Int# -> [(Target, ByteSet)] -> CGM (Code Q r)
+      emitDispatchAt rAt iAt branches = do
+        let nextIAt = [||addInt# $$iAt 1#||]
+        eofC <- onFinish sk.skCont rAt
+        let emitT :: Code Q Int# -> Target -> CGM (Code Q r)
+            emitT bCode = \case
+              TargetFinish -> pure eofC
+              TargetInlineFinish newCont updR -> onFinish newCont (if updR then nextIAt else rAt)
+              TargetCall nextKey updR -> onCall nextKey (if updR then nextIAt else rAt) nextIAt
+              TargetSkipCall skipR' updR -> onSkipCall skipR' (if updR then nextIAt else rAt) nextIAt
+              TargetScanUInt pIdx -> onScanUInt pIdx bCode nextIAt
+        dispatchC <- case branches of
+          [] -> pure eofC
+          [(singleTarget, _)] -> emitT (env.envReadByte iAt) singleTarget
+          _ -> do
+            let score (t, bs) = (BSet.size bs, t == TargetFinish)
+                (defaultTarget, _) = maximumBy (comparing score) branches
+                explicitBranches =
+                  sortOn (\(_, bs) -> BSet.firstByte bs)
+                    [(t, bs) | (t, bs) <- branches, t /= defaultTarget]
+            bName <- lift (newName "_b")
+            let bCode = unsafeCodeCoerce (pure (VarE bName))
+            defaultC <- emitT bCode defaultTarget
+            branchCodes <- mapM (\(t, bs) -> (bs,) <$> emitT bCode t) explicitBranches
+            pure $
+              unsafeCodeCoerce $ do
+                bReadExp <- unTypeCode (env.envReadByte iAt)
+                bodyExp <- unTypeCode (emitByteDispatch bCode branchCodes defaultC)
+                pure $ LetE [ValD (VarP bName) (NormalB bReadExp) []] bodyExp
+        pure $
+          unsafeCodeCoerce $ do
+            condE <- unTypeCode [||geInt# $$iAt $$(env.envEnd)||]
+            eofE <- unTypeCode eofC
+            dispE <- unTypeCode dispatchC
+            pure $
+              CaseE
+                condE
+                [ Match (LitP (IntPrimL 1)) (NormalB eofE) []
+                , Match WildP (NormalB dispE) []
+                ]
+
+  case mSelfLoop of
+    Just (selfT, updR, stopBytes) -> do
+      siName <- lift (newName "_si")
+      let siC = unsafeCodeCoerce (pure (VarE siName))
+          curRC' = if updR then siC else curRC
+          remaining = [(t, bs) | (t, bs) <- grouped, t /= selfT]
+      bodyC <- emitDispatchAt curRC' siC remaining
+      let scanC = env.envScanUntil iC env.envEnd stopBytes
       pure $
         unsafeCodeCoerce $ do
-          bReadExp <- unTypeCode (env.envReadByte iC)
-          bodyExp <- unTypeCode (emitByteDispatch bCode branchCodes defaultC)
-          pure $ LetE [ValD (VarP bName) (NormalB bReadExp) []] bodyExp
-
-  pure $
-    unsafeCodeCoerce $ do
-      condE <- unTypeCode [||geInt# $$iC $$(env.envEnd)||]
-      eofE <- unTypeCode eofC
-      dispE <- unTypeCode dispatchC
-      pure $
-        CaseE
-          condE
-          [ Match (LitP (IntPrimL 1)) (NormalB eofE) []
-          , Match WildP (NormalB dispE) []
-          ]
+          scanE <- unTypeCode scanC
+          bodyE <- unTypeCode bodyC
+          pure $ CaseE scanE [Match (VarP siName) (NormalB bodyE) []]
+    Nothing ->
+      emitDispatchAt curRC iC grouped
 
 classifyClass :: CGEnv s a -> StateKey -> ByteSet -> (ByteSet, Target)
 classifyClass env sk cls =

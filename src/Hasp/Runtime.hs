@@ -1,11 +1,15 @@
 {-# LANGUAGE BangPatterns #-}
+{-# LANGUAGE CPP #-}
 {-# LANGUAGE MagicHash #-}
 {-# LANGUAGE UnboxedSums #-}
 {-# LANGUAGE UnboxedTuples #-}
 
+#include "MachDeps.h"
+
 module Hasp.Runtime (
   -- * Unboxed parser result type
   ParseRes#,
+  failDummy,
 
   -- * ByteString buffer primitives
   withBSBuf,
@@ -13,6 +17,14 @@ module Hasp.Runtime (
   sliceBS,
   parseIntAddr,
   scanUIntAddr#,
+  scanUntil1Addr#,
+  scanUntil2Addr#,
+  scanUntil3Addr#,
+  scanUntil4Addr#,
+  matchLit2Addr#,
+  matchLit3Addr#,
+  matchLit4Addr#,
+  matchLitOverlap4Addr#,
   coldErrorBS,
   coldTrailingErrorBS,
 
@@ -22,6 +34,14 @@ module Hasp.Runtime (
   sliceText,
   parseIntByteArray,
   scanUIntByteArray#,
+  scanUntil1ByteArray#,
+  scanUntil2ByteArray#,
+  scanUntil3ByteArray#,
+  scanUntil4ByteArray#,
+  matchLit2ByteArray#,
+  matchLit3ByteArray#,
+  matchLit4ByteArray#,
+  matchLitOverlap4ByteArray#,
   coldErrorText,
   coldTrailingErrorText,
 
@@ -39,6 +59,8 @@ module Hasp.Runtime (
 
   -- * Unboxed comparison helpers
   inRange#,
+  isAsciiAlpha#,
+  lutLookup#,
   eqInt#,
   geInt#,
   addInt#,
@@ -66,19 +88,39 @@ import GHC.Exts (
   ByteArray#,
   Int (..),
   Int#,
+  Word#,
+  and#,
+  andI#,
+  ctz#,
+  eqWord#,
+  indexWord16OffAddr#,
+  indexWord32OffAddr#,
   indexWord8Array#,
+  indexWord8ArrayAsWord#,
+  indexWord8ArrayAsWord16#,
+  indexWord8ArrayAsWord32#,
   indexWord8OffAddr#,
+  indexWordOffAddr#,
   int2Word#,
   leWord#,
   minusWord#,
+  not#,
+  or#,
+  plusAddr#,
   runRW#,
   sizeofByteArray#,
+  timesWord#,
   touch#,
+  uncheckedShiftRL#,
+  word16ToWord#,
   word2Int#,
+  word32ToWord#,
   word8ToWord#,
+  xor#,
   (*#),
   (+#),
   (-#),
+  (<=#),
   (==#),
   (>=#),
  )
@@ -89,9 +131,19 @@ import Hasp.Error (ErrorItem (..), ParseError, makeParseError)
 -- Unboxed parser result type
 -- ---------------------------------------------------------------------------
 
--- | Zero-allocation unboxed result returned by generated fused parser workers:
--- @(# (# failOffset#, errorSiteId# #) | (# value, nextOffset# #) #)@.
-type ParseRes# a = (# (# Int#, Int# #) | (# a, Int# #) #)
+-- | Zero-allocation flat unboxed result returned by generated fused parser workers:
+-- @(# tag#, posOrFailOff#, value #)@ where @tag# == 0#@ indicates success
+-- @(pos#, value)@ and @tag# > 0#@ indicates failure @(failOff#, tag# - 1#)@.
+-- Using a flat unboxed tuple (instead of an unboxed sum) allows GHC's CPR
+-- analysis to unbox single-constructor return values across parser calls, and
+-- @0#@ as the success tag compiles to a single @test/jz@ check.
+type ParseRes# a = (# Int#, Int#, a #)
+
+-- | Diverging placeholder stored in the value slot of a failed 'ParseRes#'.
+-- Never evaluated on failure paths; kept NOINLINE to avoid code-size bloat.
+{-# NOINLINE failDummy #-}
+failDummy :: a
+failDummy = errorWithoutStackTrace "Hasp.Runtime: unreachable failure payload"
 
 -- ---------------------------------------------------------------------------
 -- Unboxed arithmetic / dispatch helpers (always inlined)
@@ -101,6 +153,15 @@ type ParseRes# a = (# (# Int#, Int# #) | (# a, Int# #) #)
 inRange# :: Int# -> Int# -> Int# -> Int#
 inRange# b# lo# hi# =
   leWord# (minusWord# (int2Word# b#) (int2Word# lo#)) (int2Word# (hi# -# lo#))
+
+{-# INLINE isAsciiAlpha# #-}
+isAsciiAlpha# :: Int# -> Int#
+isAsciiAlpha# b# =
+  leWord# (minusWord# (or# (int2Word# b#) 32##) 97##) 25##
+
+{-# INLINE lutLookup# #-}
+lutLookup# :: Addr# -> Int# -> Int#
+lutLookup# tbl# b# = readByteAddr# tbl# b#
 
 {-# INLINE eqInt# #-}
 eqInt# :: Int# -> Int# -> Int#
@@ -173,6 +234,230 @@ scanUIntAddr# addr# acc0# i0# end# = go acc0# i0#
               1# -> go ((acc# *# 10#) +# d#) (i# +# 1#)
               _ -> (# acc#, i# #)
 
+-- ---------------------------------------------------------------------------
+-- 64-bit SWAR stop-byte scanners (8 bytes/step + exact scalar tail)
+-- ---------------------------------------------------------------------------
+
+#if WORD_SIZE_IN_BITS == 64 && !defined(WORDS_BIGENDIAN)
+{-# INLINE splatByte# #-}
+splatByte# :: Int# -> Word#
+splatByte# c# = timesWord# (int2Word# c#) 0x0101010101010101##
+
+{-# INLINE hasByte# #-}
+hasByte# :: Word# -> Word# -> Word#
+hasByte# w# mask# =
+  let !x# = xor# w# mask#
+   in and# (and# (minusWord# x# 0x0101010101010101##) (not# x#)) 0x8080808080808080##
+#endif
+
+{-# INLINE scanUntil1Addr# #-}
+scanUntil1Addr# :: Addr# -> Int# -> Int# -> Int# -> Int#
+scanUntil1Addr# addr# i0# end# c1# =
+#if WORD_SIZE_IN_BITS == 64 && !defined(WORDS_BIGENDIAN)
+  go8 i0#
+ where
+  !m1# = splatByte# c1#
+  !end8# = end# -# 8#
+  go8 i# =
+    case i# <=# end8# of
+      1# ->
+        let !w# = indexWordOffAddr# (plusAddr# addr# i#) 0#
+            !m# = hasByte# w# m1#
+         in case m# of
+              0## -> go8 (i# +# 8#)
+              _ -> i# +# word2Int# (uncheckedShiftRL# (ctz# m#) 3#)
+      _ -> go1 i#
+#else
+  go1 i0#
+ where
+#endif
+  go1 i# =
+    case i# >=# end# of
+      1# -> i#
+      _ ->
+        let !b# = readByteAddr# addr# i#
+         in case b# ==# c1# of
+              1# -> i#
+              _ -> go1 (i# +# 1#)
+
+{-# INLINE scanUntil2Addr# #-}
+scanUntil2Addr# :: Addr# -> Int# -> Int# -> Int# -> Int# -> Int#
+scanUntil2Addr# addr# i0# end# c1# c2# =
+#if WORD_SIZE_IN_BITS == 64 && !defined(WORDS_BIGENDIAN)
+  go8 i0#
+ where
+  !m1# = splatByte# c1#
+  !m2# = splatByte# c2#
+  !end8# = end# -# 8#
+  go8 i# =
+    case i# <=# end8# of
+      1# ->
+        let !w# = indexWordOffAddr# (plusAddr# addr# i#) 0#
+            !m# = or# (hasByte# w# m1#) (hasByte# w# m2#)
+         in case m# of
+              0## -> go8 (i# +# 8#)
+              _ -> i# +# word2Int# (uncheckedShiftRL# (ctz# m#) 3#)
+      _ -> go1 i#
+#else
+  go1 i0#
+ where
+#endif
+  go1 i# =
+    case i# >=# end# of
+      1# -> i#
+      _ ->
+        let !b# = readByteAddr# addr# i#
+         in case b# ==# c1# of
+              1# -> i#
+              _ -> case b# ==# c2# of
+                1# -> i#
+                _ -> go1 (i# +# 1#)
+
+{-# INLINE scanUntil3Addr# #-}
+scanUntil3Addr# :: Addr# -> Int# -> Int# -> Int# -> Int# -> Int# -> Int#
+scanUntil3Addr# addr# i0# end# c1# c2# c3# =
+#if WORD_SIZE_IN_BITS == 64 && !defined(WORDS_BIGENDIAN)
+  go8 i0#
+ where
+  !m1# = splatByte# c1#
+  !m2# = splatByte# c2#
+  !m3# = splatByte# c3#
+  !end8# = end# -# 8#
+  go8 i# =
+    case i# <=# end8# of
+      1# ->
+        let !w# = indexWordOffAddr# (plusAddr# addr# i#) 0#
+            !m# = or# (or# (hasByte# w# m1#) (hasByte# w# m2#)) (hasByte# w# m3#)
+         in case m# of
+              0## -> go8 (i# +# 8#)
+              _ -> i# +# word2Int# (uncheckedShiftRL# (ctz# m#) 3#)
+      _ -> go1 i#
+#else
+  go1 i0#
+ where
+#endif
+  go1 i# =
+    case i# >=# end# of
+      1# -> i#
+      _ ->
+        let !b# = readByteAddr# addr# i#
+         in case b# ==# c1# of
+              1# -> i#
+              _ -> case b# ==# c2# of
+                1# -> i#
+                _ -> case b# ==# c3# of
+                  1# -> i#
+                  _ -> go1 (i# +# 1#)
+
+{-# INLINE scanUntil4Addr# #-}
+scanUntil4Addr# :: Addr# -> Int# -> Int# -> Int# -> Int# -> Int# -> Int# -> Int#
+scanUntil4Addr# addr# i0# end# c1# c2# c3# c4# =
+#if WORD_SIZE_IN_BITS == 64 && !defined(WORDS_BIGENDIAN)
+  go8 i0#
+ where
+  !m1# = splatByte# c1#
+  !m2# = splatByte# c2#
+  !m3# = splatByte# c3#
+  !m4# = splatByte# c4#
+  !end8# = end# -# 8#
+  go8 i# =
+    case i# <=# end8# of
+      1# ->
+        let !w# = indexWordOffAddr# (plusAddr# addr# i#) 0#
+            !m# = or# (or# (hasByte# w# m1#) (hasByte# w# m2#)) (or# (hasByte# w# m3#) (hasByte# w# m4#))
+         in case m# of
+              0## -> go8 (i# +# 8#)
+              _ -> i# +# word2Int# (uncheckedShiftRL# (ctz# m#) 3#)
+      _ -> go1 i#
+#else
+  go1 i0#
+ where
+#endif
+  go1 i# =
+    case i# >=# end# of
+      1# -> i#
+      _ ->
+        let !b# = readByteAddr# addr# i#
+         in case b# ==# c1# of
+              1# -> i#
+              _ -> case b# ==# c2# of
+                1# -> i#
+                _ -> case b# ==# c3# of
+                  1# -> i#
+                  _ -> case b# ==# c4# of
+                    1# -> i#
+                    _ -> go1 (i# +# 1#)
+
+-- ---------------------------------------------------------------------------
+-- Multi-byte fixed literal matchers (2..8 bytes in 1..2 loads)
+-- ---------------------------------------------------------------------------
+
+{-# INLINE matchLit2Addr# #-}
+matchLit2Addr# :: Addr# -> Int# -> Int# -> Word# -> Int#
+matchLit2Addr# addr# i# end# expected# =
+  case (i# +# 2#) <=# end# of
+    1# ->
+#if !defined(WORDS_BIGENDIAN)
+      eqWord# (word16ToWord# (indexWord16OffAddr# (plusAddr# addr# i#) 0#)) expected#
+#else
+      andI#
+        (eqWord# (int2Word# (readByteAddr# addr# i#)) (and# expected# 0xFF##))
+        (eqWord# (int2Word# (readByteAddr# addr# (i# +# 1#))) (uncheckedShiftRL# expected# 8#))
+#endif
+    _ -> 0#
+
+{-# INLINE matchLit3Addr# #-}
+matchLit3Addr# :: Addr# -> Int# -> Int# -> Word# -> Word# -> Int#
+matchLit3Addr# addr# i# end# w0# w1# =
+  case (i# +# 3#) <=# end# of
+    1# ->
+#if !defined(WORDS_BIGENDIAN)
+      andI#
+        (eqWord# (word16ToWord# (indexWord16OffAddr# (plusAddr# addr# i#) 0#)) w0#)
+        (eqWord# (word16ToWord# (indexWord16OffAddr# (plusAddr# addr# (i# +# 1#)) 0#)) w1#)
+#else
+      andI#
+        (andI#
+          (eqWord# (int2Word# (readByteAddr# addr# i#)) (and# w0# 0xFF##))
+          (eqWord# (int2Word# (readByteAddr# addr# (i# +# 1#))) (uncheckedShiftRL# w0# 8#)))
+        (eqWord# (int2Word# (readByteAddr# addr# (i# +# 2#))) (uncheckedShiftRL# w1# 8#))
+#endif
+    _ -> 0#
+
+{-# INLINE matchLit4Addr# #-}
+matchLit4Addr# :: Addr# -> Int# -> Int# -> Word# -> Int#
+matchLit4Addr# addr# i# end# expected# =
+  case (i# +# 4#) <=# end# of
+    1# ->
+#if !defined(WORDS_BIGENDIAN)
+      eqWord# (word32ToWord# (indexWord32OffAddr# (plusAddr# addr# i#) 0#)) expected#
+#else
+      andI#
+        (andI#
+          (eqWord# (int2Word# (readByteAddr# addr# i#)) (and# expected# 0xFF##))
+          (eqWord# (int2Word# (readByteAddr# addr# (i# +# 1#))) (and# (uncheckedShiftRL# expected# 8#) 0xFF##)))
+        (andI#
+          (eqWord# (int2Word# (readByteAddr# addr# (i# +# 2#))) (and# (uncheckedShiftRL# expected# 16#) 0xFF##))
+          (eqWord# (int2Word# (readByteAddr# addr# (i# +# 3#))) (uncheckedShiftRL# expected# 24#)))
+#endif
+    _ -> 0#
+
+{-# INLINE matchLitOverlap4Addr# #-}
+matchLitOverlap4Addr# :: Addr# -> Int# -> Int# -> Int# -> Int# -> Word# -> Word# -> Int#
+matchLitOverlap4Addr# addr# i# end# len# off2# w0# w1# =
+  case (i# +# len#) <=# end# of
+    1# ->
+#if !defined(WORDS_BIGENDIAN)
+      andI#
+        (eqWord# (word32ToWord# (indexWord32OffAddr# (plusAddr# addr# i#) 0#)) w0#)
+        (eqWord# (word32ToWord# (indexWord32OffAddr# (plusAddr# addr# (i# +# off2#)) 0#)) w1#)
+#else
+      andI#
+        (matchLit4Addr# addr# i# end# w0#)
+        (matchLit4Addr# addr# (i# +# off2#) end# w1#)
+#endif
+    _ -> 0#
+
 {-# NOINLINE coldErrorBS #-}
 coldErrorBS :: String -> ByteString -> Int -> Int -> Int -> IM.IntMap [ErrorItem] -> ParseError
 coldErrorBS srcName bs baseOff failOff errId errTable =
@@ -242,6 +527,210 @@ scanUIntByteArray# ba# acc0# i0# end# = go acc0# i0#
          in case leWord# (int2Word# d#) 9## of
               1# -> go ((acc# *# 10#) +# d#) (i# +# 1#)
               _ -> (# acc#, i# #)
+
+{-# INLINE scanUntil1ByteArray# #-}
+scanUntil1ByteArray# :: ByteArray# -> Int# -> Int# -> Int# -> Int#
+scanUntil1ByteArray# ba# i0# end# c1# =
+#if WORD_SIZE_IN_BITS == 64 && !defined(WORDS_BIGENDIAN)
+  go8 i0#
+ where
+  !m1# = splatByte# c1#
+  !end8# = end# -# 8#
+  go8 i# =
+    case i# <=# end8# of
+      1# ->
+        let !w# = indexWord8ArrayAsWord# ba# i#
+            !m# = hasByte# w# m1#
+         in case m# of
+              0## -> go8 (i# +# 8#)
+              _ -> i# +# word2Int# (uncheckedShiftRL# (ctz# m#) 3#)
+      _ -> go1 i#
+#else
+  go1 i0#
+ where
+#endif
+  go1 i# =
+    case i# >=# end# of
+      1# -> i#
+      _ ->
+        let !b# = readByteArray# ba# i#
+         in case b# ==# c1# of
+              1# -> i#
+              _ -> go1 (i# +# 1#)
+
+{-# INLINE scanUntil2ByteArray# #-}
+scanUntil2ByteArray# :: ByteArray# -> Int# -> Int# -> Int# -> Int# -> Int#
+scanUntil2ByteArray# ba# i0# end# c1# c2# =
+#if WORD_SIZE_IN_BITS == 64 && !defined(WORDS_BIGENDIAN)
+  go8 i0#
+ where
+  !m1# = splatByte# c1#
+  !m2# = splatByte# c2#
+  !end8# = end# -# 8#
+  go8 i# =
+    case i# <=# end8# of
+      1# ->
+        let !w# = indexWord8ArrayAsWord# ba# i#
+            !m# = or# (hasByte# w# m1#) (hasByte# w# m2#)
+         in case m# of
+              0## -> go8 (i# +# 8#)
+              _ -> i# +# word2Int# (uncheckedShiftRL# (ctz# m#) 3#)
+      _ -> go1 i#
+#else
+  go1 i0#
+ where
+#endif
+  go1 i# =
+    case i# >=# end# of
+      1# -> i#
+      _ ->
+        let !b# = readByteArray# ba# i#
+         in case b# ==# c1# of
+              1# -> i#
+              _ -> case b# ==# c2# of
+                1# -> i#
+                _ -> go1 (i# +# 1#)
+
+{-# INLINE scanUntil3ByteArray# #-}
+scanUntil3ByteArray# :: ByteArray# -> Int# -> Int# -> Int# -> Int# -> Int# -> Int#
+scanUntil3ByteArray# ba# i0# end# c1# c2# c3# =
+#if WORD_SIZE_IN_BITS == 64 && !defined(WORDS_BIGENDIAN)
+  go8 i0#
+ where
+  !m1# = splatByte# c1#
+  !m2# = splatByte# c2#
+  !m3# = splatByte# c3#
+  !end8# = end# -# 8#
+  go8 i# =
+    case i# <=# end8# of
+      1# ->
+        let !w# = indexWord8ArrayAsWord# ba# i#
+            !m# = or# (or# (hasByte# w# m1#) (hasByte# w# m2#)) (hasByte# w# m3#)
+         in case m# of
+              0## -> go8 (i# +# 8#)
+              _ -> i# +# word2Int# (uncheckedShiftRL# (ctz# m#) 3#)
+      _ -> go1 i#
+#else
+  go1 i0#
+ where
+#endif
+  go1 i# =
+    case i# >=# end# of
+      1# -> i#
+      _ ->
+        let !b# = readByteArray# ba# i#
+         in case b# ==# c1# of
+              1# -> i#
+              _ -> case b# ==# c2# of
+                1# -> i#
+                _ -> case b# ==# c3# of
+                  1# -> i#
+                  _ -> go1 (i# +# 1#)
+
+{-# INLINE scanUntil4ByteArray# #-}
+scanUntil4ByteArray# :: ByteArray# -> Int# -> Int# -> Int# -> Int# -> Int# -> Int# -> Int#
+scanUntil4ByteArray# ba# i0# end# c1# c2# c3# c4# =
+#if WORD_SIZE_IN_BITS == 64 && !defined(WORDS_BIGENDIAN)
+  go8 i0#
+ where
+  !m1# = splatByte# c1#
+  !m2# = splatByte# c2#
+  !m3# = splatByte# c3#
+  !m4# = splatByte# c4#
+  !end8# = end# -# 8#
+  go8 i# =
+    case i# <=# end8# of
+      1# ->
+        let !w# = indexWord8ArrayAsWord# ba# i#
+            !m# = or# (or# (hasByte# w# m1#) (hasByte# w# m2#)) (or# (hasByte# w# m3#) (hasByte# w# m4#))
+         in case m# of
+              0## -> go8 (i# +# 8#)
+              _ -> i# +# word2Int# (uncheckedShiftRL# (ctz# m#) 3#)
+      _ -> go1 i#
+#else
+  go1 i0#
+ where
+#endif
+  go1 i# =
+    case i# >=# end# of
+      1# -> i#
+      _ ->
+        let !b# = readByteArray# ba# i#
+         in case b# ==# c1# of
+              1# -> i#
+              _ -> case b# ==# c2# of
+                1# -> i#
+                _ -> case b# ==# c3# of
+                  1# -> i#
+                  _ -> case b# ==# c4# of
+                    1# -> i#
+                    _ -> go1 (i# +# 1#)
+
+{-# INLINE matchLit2ByteArray# #-}
+matchLit2ByteArray# :: ByteArray# -> Int# -> Int# -> Word# -> Int#
+matchLit2ByteArray# ba# i# end# expected# =
+  case (i# +# 2#) <=# end# of
+    1# ->
+#if !defined(WORDS_BIGENDIAN)
+      eqWord# (word16ToWord# (indexWord8ArrayAsWord16# ba# i#)) expected#
+#else
+      andI#
+        (eqWord# (int2Word# (readByteArray# ba# i#)) (and# expected# 0xFF##))
+        (eqWord# (int2Word# (readByteArray# ba# (i# +# 1#))) (uncheckedShiftRL# expected# 8#))
+#endif
+    _ -> 0#
+
+{-# INLINE matchLit3ByteArray# #-}
+matchLit3ByteArray# :: ByteArray# -> Int# -> Int# -> Word# -> Word# -> Int#
+matchLit3ByteArray# ba# i# end# w0# w1# =
+  case (i# +# 3#) <=# end# of
+    1# ->
+#if !defined(WORDS_BIGENDIAN)
+      andI#
+        (eqWord# (word16ToWord# (indexWord8ArrayAsWord16# ba# i#)) w0#)
+        (eqWord# (word16ToWord# (indexWord8ArrayAsWord16# ba# (i# +# 1#))) w1#)
+#else
+      andI#
+        (andI#
+          (eqWord# (int2Word# (readByteArray# ba# i#)) (and# w0# 0xFF##))
+          (eqWord# (int2Word# (readByteArray# ba# (i# +# 1#))) (uncheckedShiftRL# w0# 8#)))
+        (eqWord# (int2Word# (readByteArray# ba# (i# +# 2#))) (uncheckedShiftRL# w1# 8#))
+#endif
+    _ -> 0#
+
+{-# INLINE matchLit4ByteArray# #-}
+matchLit4ByteArray# :: ByteArray# -> Int# -> Int# -> Word# -> Int#
+matchLit4ByteArray# ba# i# end# expected# =
+  case (i# +# 4#) <=# end# of
+    1# ->
+#if !defined(WORDS_BIGENDIAN)
+      eqWord# (word32ToWord# (indexWord8ArrayAsWord32# ba# i#)) expected#
+#else
+      andI#
+        (andI#
+          (eqWord# (int2Word# (readByteArray# ba# i#)) (and# expected# 0xFF##))
+          (eqWord# (int2Word# (readByteArray# ba# (i# +# 1#))) (and# (uncheckedShiftRL# expected# 8#) 0xFF##)))
+        (andI#
+          (eqWord# (int2Word# (readByteArray# ba# (i# +# 2#))) (and# (uncheckedShiftRL# expected# 16#) 0xFF##))
+          (eqWord# (int2Word# (readByteArray# ba# (i# +# 3#))) (uncheckedShiftRL# expected# 24#)))
+#endif
+    _ -> 0#
+
+{-# INLINE matchLitOverlap4ByteArray# #-}
+matchLitOverlap4ByteArray# :: ByteArray# -> Int# -> Int# -> Int# -> Int# -> Word# -> Word# -> Int#
+matchLitOverlap4ByteArray# ba# i# end# len# off2# w0# w1# =
+  case (i# +# len#) <=# end# of
+    1# ->
+#if !defined(WORDS_BIGENDIAN)
+      andI#
+        (eqWord# (word32ToWord# (indexWord8ArrayAsWord32# ba# i#)) w0#)
+        (eqWord# (word32ToWord# (indexWord8ArrayAsWord32# ba# (i# +# off2#))) w1#)
+#else
+      andI#
+        (matchLit4ByteArray# ba# i# end# w0#)
+        (matchLit4ByteArray# ba# (i# +# off2#) end# w1#)
+#endif
+    _ -> 0#
 
 {-# NOINLINE coldErrorText #-}
 coldErrorText :: String -> Text -> Int -> Int -> Int -> IM.IntMap [ErrorItem] -> ParseError

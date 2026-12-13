@@ -224,6 +224,27 @@ unitTests =
         case rF of
           Right n -> assertBool ("expected >= 80 objects, got " <> show n) (n >= 80)
           Left err -> assertFailure (prettyParseError jsonData err)
+    , testCase "SWAR string scanning & multi-byte literals handle all lengths 0..25 and EOF boundaries" $ do
+        -- Test string lengths across 8-byte SWAR chunk boundaries (0..25) with & without escapes
+        mapM_
+          ( \n -> do
+              let s = BS.replicate n (fromIntegral (fromEnum 'a'))
+                  doc = "{\"k\":\"" <> s <> "\",\"b\":true,\"f\":false,\"n\":null}"
+              parseJsonFused doc @?= Right 1
+              parseJsonFused doc @?= parseJsonUnfused doc
+              let escDoc = "{\"k\":\"" <> s <> "\\\"x\\\\y\"}"
+              parseJsonFused escDoc @?= Right 1
+              parseJsonFused escDoc @?= parseJsonUnfused escDoc
+          )
+          [0 .. 25]
+        -- Truncated multi-byte literals at EOF must fail cleanly without out-of-bounds reads
+        mapM_
+          ( \bad -> do
+              case parseJsonFused bad of
+                Left _ -> pure ()
+                Right v -> assertFailure ("expected parse error for " <> show bad <> ", got " <> show v)
+          )
+          ["{\"a\":t}", "{\"a\":tr}", "{\"a\":tru}", "{\"a\":f}", "{\"a\":fals}", "{\"a\":nul}", "{\"a\":\"abc"]
     , testCase "Fused JSON parse error has accurate line, column, and label" $ do
         let badJson = "{\n  \"count\": }\n}"
         case parseJsonFused badJson of
