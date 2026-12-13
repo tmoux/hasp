@@ -1,6 +1,6 @@
 # hasp
 
-**hasp** is a typed algebraic parser combinator library for Haskell. You write regular-expression lexers and context-free grammars using familiar combinators; at compile time, `hasp` statically checks your grammar for unambiguity, fuses the lexer and parser into a single token-free deterministic state machine, and compiles it with Template Haskell into unboxed, zero-backtracking code guaranteed to run in $O(n)$ linear time.
+**hasp** is a typed algebraic parser combinator library for Haskell designed for a restricted class of unambiguous context-free grammars—those that can be parsed deterministically without backtracking in $O(n)$ linear time. You write regular-expression lexers and grammars using familiar combinators; at compile time, `hasp` statically verifies that your grammar belongs to this deterministic, unambiguous subset, fuses the lexer and parser into a single token-free state machine, and compiles it with Template Haskell into unboxed linear-time code.
 
 Because lexing, tokenization, and combinator dispatch disappear at compile time, `hasp` delivers multi-GB/s throughput with minimal allocation—outperforming existing Haskell parser combinators across the board and matching or exceeding production C/C++ and Rust parsers on many formats.
 
@@ -135,7 +135,7 @@ expr = chainl1 term                                | parseArith = $$(compilePars
 |---|---|---|
 | **Combinators** | `<\|>`, `<$>`, `<*>`, `between`, `chainl1`, `<?>` | Same core combinators (`<\|>`, `<$$>`, `<@@>`, `between`, `chainl1`, `<?>`, plus `manyFoldL` / `sepByFoldL`) |
 | **Recursion** | Ordinary Haskell recursion | Explicit `fix` / `fix2` / `fix3` so the compiler can inspect and typecheck cycles |
-| **Semantic actions** | Ordinary Haskell functions | Typed Template Haskell quotes (`[||(+)||]`) that inline into generated loops |
+| **Semantic actions** | Ordinary Haskell functions | Typed Template Haskell quotes (`[\|\|(+)\|\|]`) that inline into generated loops |
 | **Whitespace & lexing** | Manual `lexeme` / `symbol` wrappers in the grammar | Separate regex lexer fused into parser states at compile time |
 | **Ambiguity & left recursion** | Silent shadowing, infinite loops, or backtracking via `try` | Rejected at compile time |
 | **Execution model** | Interpreted combinator closures | Single-pass deterministic state machine guaranteed to run in $O(n)$ time |
