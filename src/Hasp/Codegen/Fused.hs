@@ -1,5 +1,10 @@
+{-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE MagicHash #-}
+{-# LANGUAGE PolyKinds #-}
+{-# LANGUAGE RecordWildCards #-}
 {-# LANGUAGE TemplateHaskellQuotes #-}
+{-# LANGUAGE UnboxedSums #-}
+{-# LANGUAGE UnboxedTuples #-}
 
 module Hasp.Codegen.Fused (
   CodegenMode (..),
@@ -17,9 +22,10 @@ import Data.List (maximumBy, sortOn)
 import qualified Data.Map.Strict as M
 import Data.Ord (comparing)
 import Data.Word (Word8)
+import GHC.Exts (Int#, RuntimeRep, TYPE)
 import Hasp.Action (StagedAct (..), applyStaged, ignoresInput)
 import Hasp.Backend (InputBackend (..))
-import Hasp.DGNF (NTSeq (..), unLoopId, unNTId)
+import Hasp.DGNF (LoopId, NTId, NTSeq (..), unLoopId, unNTId)
 import Hasp.Error (ErrorItem (..), ParseError)
 import Hasp.Fusion (
   FusedGrammar (..),
@@ -33,7 +39,7 @@ import Hasp.Fusion (
 import Hasp.Regex (Regex (..), charClassesMany, deriv, nullable)
 import Hasp.Regex.ByteSet (ByteSet)
 import qualified Hasp.Regex.ByteSet as BSet
-import Hasp.Runtime (addInt#, buildErrorTable, eqInt#, geInt#, inRange#)
+import Hasp.Runtime (ParseRes#, addInt#, buildErrorTable, eqInt#, geInt#, inRange#)
 import Language.Haskell.TH (
   Body (..),
   Clause (..),
@@ -49,16 +55,159 @@ import Language.Haskell.TH (
   unTypeCode,
   unsafeCodeCoerce,
  )
+import Language.Haskell.TH.Syntax (liftTyped)
 
--- | Whether the generated parser consumes the full input (with trailing skip + EOF)
--- or parses a prefix and returns the remaining slice.
 data CodegenMode
   = ModeFull
   | ModePrefix
   deriving (Eq, Show)
 
 -- ---------------------------------------------------------------------------
--- Memoized DFA State Keys (flap §5.4)
+-- Typed Code Q Primitives (all type-checked at library compile time!)
+-- ---------------------------------------------------------------------------
+
+intPrimCode :: Int -> Code Q Int#
+intPrimCode n = unsafeCodeCoerce (pure (LitE (IntPrimL (fromIntegral n))))
+
+okCode :: Code Q a -> Code Q Int# -> Code Q (ParseRes# a)
+okCode val pos = [||(# | (# $$val, $$pos #) #)||]
+
+failCode :: Code Q Int# -> Code Q Int# -> Code Q (ParseRes# a)
+failCode off errId = [||(# (# $$off, $$errId #) | #)||]
+
+-- | Typed pattern match on @ParseRes# a@ returning @ParseRes# b@.
+matchRes ::
+  Code Q (ParseRes# a) ->
+  (Code Q Int# -> Code Q Int# -> Code Q (ParseRes# b)) ->
+  (Code Q a -> Code Q Int# -> Code Q (ParseRes# b)) ->
+  Code Q (ParseRes# b)
+matchRes res onFail onOk =
+  [||
+  case $$res of
+    (# (# _fo, _fe #) | #) -> $$(onFail [||_fo||] [||_fe||])
+    (# | (# _x, _p #) #) -> $$(onOk [||_x||] [||_p||])
+  ||]
+
+-- | Typed pattern match on @ParseRes# a@ discarding the parsed value (for @SFst@).
+matchResDiscard ::
+  Code Q (ParseRes# a) ->
+  (Code Q Int# -> Code Q Int# -> Code Q (ParseRes# b)) ->
+  (Code Q Int# -> Code Q (ParseRes# b)) ->
+  Code Q (ParseRes# b)
+matchResDiscard res onFail onOk =
+  [||
+  case $$res of
+    (# (# _fo, _fe #) | #) -> $$(onFail [||_fo||] [||_fe||])
+    (# | (# _, _p #) #) -> $$(onOk [||_p||])
+  ||]
+
+-- | Typed pattern match on @ParseRes# a@ returning a boxed result @b :: Type@.
+matchResBoxed ::
+  Code Q (ParseRes# a) ->
+  (Code Q Int# -> Code Q Int# -> Code Q b) ->
+  (Code Q a -> Code Q Int# -> Code Q b) ->
+  Code Q b
+matchResBoxed res onFail onOk =
+  [||
+  case $$res of
+    (# (# _fo, _fe #) | #) -> $$(onFail [||_fo||] [||_fe||])
+    (# | (# _x, _p #) #) -> $$(onOk [||_x||] [||_p||])
+  ||]
+
+-- ---------------------------------------------------------------------------
+-- Typed ErrorItem / ErrorTable Lifting (100% Code Q)
+-- ---------------------------------------------------------------------------
+
+liftErrorItem :: ErrorItem -> Code Q ErrorItem
+liftErrorItem = \case
+  EndOfInput -> [||EndOfInput||]
+  UnexpectedByte w -> [||UnexpectedByte $$(liftTyped w)||]
+  UnexpectedSlice bs -> [||UnexpectedSlice (BS.pack $$(liftTyped (BS.unpack bs)))||]
+  LabelItem s -> [||LabelItem $$(liftTyped s)||]
+  TokenItem s -> [||TokenItem $$(liftTyped s)||]
+
+liftListCode :: [Code Q a] -> Code Q [a]
+liftListCode = foldr (\x xs -> [||$$x : $$xs||]) [||[]||]
+
+liftErrorTable :: IM.IntMap [ErrorItem] -> Code Q (IM.IntMap [ErrorItem])
+liftErrorTable tbl =
+  [||
+  buildErrorTable
+    $$( liftListCode
+          [ [||($$(liftTyped k), $$(liftListCode (map liftErrorItem items)))||]
+          | (k, items) <- IM.toAscList tbl
+          ]
+      )
+  ||]
+
+-- ---------------------------------------------------------------------------
+-- Typed Byte / Range Dispatch (Code Q)
+-- ---------------------------------------------------------------------------
+
+emitByteDispatch ::
+  forall (rep :: RuntimeRep) (r :: TYPE rep).
+  Code Q Int# ->
+  [(ByteSet, Code Q r)] ->
+  Code Q r ->
+  Code Q r
+emitByteDispatch bCode branches defaultCode
+  | totalBytes <= 16 =
+      unsafeCodeCoerce $ do
+        bExp <- unTypeCode bCode
+        defExp <- unTypeCode defaultCode
+        brMatches <-
+          concat
+            <$> mapM
+              ( \(bs, brCode) -> do
+                  brExp <- unTypeCode brCode
+                  pure
+                    [ Match (LitP (IntPrimL (fromIntegral w))) (NormalB brExp) []
+                    | w <- BSet.toList bs
+                    ]
+              )
+              branches
+        pure $ CaseE bExp (brMatches <> [Match WildP (NormalB defExp) []])
+  | otherwise =
+      foldr (emitRangeBranch bCode) defaultCode branches
+ where
+  totalBytes = sum [BSet.size bs | (bs, _) <- branches]
+
+emitRangeBranch ::
+  forall (rep :: RuntimeRep) (r :: TYPE rep).
+  Code Q Int# ->
+  (ByteSet, Code Q r) ->
+  Code Q r ->
+  Code Q r
+emitRangeBranch bCode (bs, branchCode) fallbackCode =
+  foldr checkRange fallbackCode (BSet.toRanges bs)
+ where
+  checkRange :: (Word8, Word8) -> Code Q r -> Code Q r
+  checkRange (lo, hi) nextCode
+    | lo == hi =
+        unsafeCodeCoerce $ do
+          cond <- unTypeCode [||eqInt# $$bCode $$(intPrimCode (fromIntegral lo))||]
+          brE <- unTypeCode branchCode
+          nxE <- unTypeCode nextCode
+          pure $
+            CaseE
+              cond
+              [ Match (LitP (IntPrimL 1)) (NormalB brE) []
+              , Match WildP (NormalB nxE) []
+              ]
+    | otherwise =
+        unsafeCodeCoerce $ do
+          cond <- unTypeCode [||inRange# $$bCode $$(intPrimCode (fromIntegral lo)) $$(intPrimCode (fromIntegral hi))||]
+          brE <- unTypeCode branchCode
+          nxE <- unTypeCode nextCode
+          pure $
+            CaseE
+              cond
+              [ Match (LitP (IntPrimL 1)) (NormalB brE) []
+              , Match WildP (NormalB nxE) []
+              ]
+
+-- ---------------------------------------------------------------------------
+-- Typed Environment + Isolated Heterogeneous LetRec Boundary
 -- ---------------------------------------------------------------------------
 
 data StateOwner
@@ -85,13 +234,18 @@ data StateKey = StateKey
 
 data Target
   = TargetFinish
-  | TargetInlineFinish !ContKind !Bool -- (newCont, updateRToNextByte)
-  | TargetCall !StateKey !Bool -- (nextStateKey, updateRToNextByte)
+  | TargetInlineFinish !ContKind !Bool
+  | TargetCall !StateKey !Bool
   deriving (Eq, Ord, Show)
 
--- ---------------------------------------------------------------------------
--- Codegen Monad
--- ---------------------------------------------------------------------------
+-- | Typed codegen environment holding buffer primitives & in-scope typed handles.
+data CGEnv s a = CGEnv
+  { envEnd :: Code Q Int#
+  , envReadByte :: Code Q Int# -> Code Q Int#
+  , envSlice :: Code Q Int# -> Code Q Int# -> Code Q s
+  , envParseInt :: Code Q Int# -> Code Q Int# -> Code Q Int
+  , envGrammar :: FusedGrammar StagedAct s a
+  }
 
 data CGState = CGState
   { cgStateNames :: !(M.Map StateKey Name)
@@ -101,89 +255,45 @@ data CGState = CGState
 
 type CGM = StateT CGState Q
 
-app :: Exp -> [Exp] -> Exp
-app = foldl AppE
+-- | Isolated untyped boundary: bind a list of mutually recursive 'FunD's around a typed body.
+bindLetRec :: [Dec] -> Code Q r -> Code Q r
+bindLetRec decls body = unsafeCodeCoerce (LetE decls <$> unTypeCode body)
 
-intPrim :: Int -> Exp
-intPrim n = LitE (IntPrimL (fromIntegral n))
+-- | Isolated untyped boundary: call a memoized state function by 'Name' at a known result type.
+callStateName :: forall (rep :: RuntimeRep) (r :: TYPE rep). Name -> [Q Exp] -> Code Q r
+callStateName fnName argQs =
+  unsafeCodeCoerce $ do
+    args <- sequence argQs
+    pure (foldl AppE (VarE fnName) args)
 
-intPrimPat :: Int -> Pat
-intPrimPat n = LitP (IntPrimL (fromIntegral n))
+-- | Isolated untyped boundary: wrap a typed state body as a 'FunD' with unboxed parameters.
+mkStateFunD ::
+  forall acc (rep :: RuntimeRep) (r :: TYPE rep).
+  Name ->
+  Bool -> -- has strict acc parameter?
+  Bool -> -- has r# parameter?
+  (Maybe (Code Q acc) -> Code Q Int# -> Maybe (Code Q Int#) -> Code Q Int# -> CGM (Code Q r)) ->
+  CGM Dec
+mkStateFunD fnName hasAcc hasR mkBody = do
+  mAccName <- if hasAcc then Just <$> lift (newName "_acc") else pure Nothing
+  startName <- lift (newName "_s")
+  mRName <- if hasR then Just <$> lift (newName "_r") else pure Nothing
+  iName <- lift (newName "_i")
 
-okExp :: Exp -> Exp -> Exp
-okExp val pos = UnboxedSumE (UnboxedTupE [Just val, Just pos]) 2 2
+  let mAccCode = fmap (\n -> unsafeCodeCoerce (pure (VarE n))) mAccName
+      startCode = unsafeCodeCoerce (pure (VarE startName))
+      mRCode = fmap (\n -> unsafeCodeCoerce (pure (VarE n))) mRName
+      iCode = unsafeCodeCoerce (pure (VarE iName))
 
-failExp :: Exp -> Exp -> Exp
-failExp off errId = UnboxedSumE (UnboxedTupE [Just off, Just errId]) 1 2
+  bodyCode <- mkBody mAccCode startCode mRCode iCode
+  bodyExp <- lift (unTypeCode bodyCode)
 
-okPat :: Name -> Name -> Pat
-okPat val pos = UnboxedSumP (UnboxedTupP [VarP val, VarP pos]) 2 2
-
-okWildValPat :: Name -> Pat
-okWildValPat pos = UnboxedSumP (UnboxedTupP [WildP, VarP pos]) 2 2
-
-failPat :: Name -> Name -> Pat
-failPat off errId = UnboxedSumP (UnboxedTupP [VarP off, VarP errId]) 1 2
-
-strictVarP :: Name -> Pat
-strictVarP n = BangP (VarP n)
-
--- | Check whether an 'NTSeq' statically ignores its incoming value.
-seqIgnoresInput :: NTSeq StagedAct a r -> Bool
-seqIgnoresInput = \case
-  NTNil -> False
-  NTCons _ (NTMap SSnd _) -> True
-  NTCons _ _ -> False
-  NTMap act rest -> ignoresInput act || seqIgnoresInput rest
-  NTLoop _ _ -> False
-
--- | Check whether any live regex in a state has at least one non-RBot derivative.
-hasNextStep :: [(Int, Regex)] -> Regex -> Regex -> Bool
-hasNextStep active skipR rejR =
-  let allRs = map snd active <> [skipR | skipR /= RBot] <> [rejR | rejR /= RBot]
-      classes = charClassesMany allRs
-   in any
-        ( \c -> case BSet.firstByte c of
-            Nothing -> False
-            Just b ->
-              any (\r -> deriv b r /= RBot) allRs
-        )
-        classes
-
-contNeedsR :: ContKind -> Bool
-contNeedsR = \case
-  ContNone -> False
-  ContReject -> False
-  ContSkip -> True
-  ContProd _ -> True
-
--- ---------------------------------------------------------------------------
--- Lifting ErrorItem & Error Table as a CAF
--- ---------------------------------------------------------------------------
-
-liftErrorItem :: ErrorItem -> Exp
-liftErrorItem = \case
-  EndOfInput -> ConE 'EndOfInput
-  UnexpectedByte w -> AppE (ConE 'UnexpectedByte) (LitE (IntegerL (fromIntegral w)))
-  UnexpectedSlice bs ->
-    AppE
-      (ConE 'UnexpectedSlice)
-      (AppE (VarE 'BS.pack) (ListE [LitE (IntegerL (fromIntegral w)) | w <- BS.unpack bs]))
-  LabelItem s -> AppE (ConE 'LabelItem) (LitE (StringL s))
-  TokenItem s -> AppE (ConE 'TokenItem) (LitE (StringL s))
-
-liftErrorTable :: IM.IntMap [ErrorItem] -> Exp
-liftErrorTable tbl =
-  AppE
-    (VarE 'buildErrorTable)
-    ( ListE
-        [ TupE
-            [ Just (LitE (IntegerL (fromIntegral k)))
-            , Just (ListE (map liftErrorItem items))
-            ]
-        | (k, items) <- IM.toAscList tbl
-        ]
-    )
+  let pats =
+        maybe [] (\a -> [BangP (VarP a)]) mAccName
+          <> [VarP startName]
+          <> maybe [] (\r -> [VarP r]) mRName
+          <> [VarP iName]
+  pure $ FunD fnName [Clause pats (NormalB bodyExp) []]
 
 -- ---------------------------------------------------------------------------
 -- Main Entry Points
@@ -199,15 +309,69 @@ generateFusedParser backend ModeFull fg =
 generateFusedParser _ ModePrefix _ =
   error "generateFusedParser: use generateFusedPrefixParser for ModePrefix"
 
--- | Generate a typed full-input fused parser with a default source name for errors.
 generateFusedParserWithName ::
   forall s a.
   InputBackend s ->
   String ->
   FusedGrammar StagedAct s a ->
   Code Q (s -> Either ParseError a)
-generateFusedParserWithName backend srcName fg =
-  unsafeCodeCoerce $ buildParserExp backend ModeFull (LitE (StringL srcName)) fg
+generateFusedParserWithName InputBackend{..} srcName fg =
+  [||
+  let errTable = $$(liftErrorTable fg.fusedErrorTable)
+   in \inp ->
+        $$( backendWithBuf [||inp||] $ \ownerCode bufCode baseStartCode endCode ->
+              unsafeCodeCoerce $ do
+                let env =
+                      CGEnv
+                        { envEnd = endCode
+                        , envReadByte = backendReadByte bufCode
+                        , envSlice = backendSlice ownerCode
+                        , envParseInt = backendParseInt bufCode
+                        , envGrammar = fg
+                        }
+                (startFn, mSkipFn, decls) <- flip evalStateT (CGState M.empty [] 0) $ do
+                  sFn <- ensureNTEntry env (unNTId fg.fusedStart)
+                  mSk <-
+                    if fg.fusedSkip /= RBot
+                      then Just <$> ensureTrailingSkipEntry env
+                      else pure Nothing
+                  ds <- gets (reverse . cgDecls)
+                  pure (sFn, mSk, ds)
+
+                let startCall :: Code Q (ParseRes# a)
+                    startCall = callStateName startFn [unTypeCode baseStartCode, unTypeCode baseStartCode]
+
+                    checkEof :: Code Q a -> Code Q Int# -> Code Q (Either ParseError a)
+                    checkEof valC posC =
+                      [||
+                      case geInt# $$posC $$endCode of
+                        1# -> Right $$valC
+                        _ -> Left $$(backendColdTrailingError (liftTyped srcName) ownerCode baseStartCode posC)
+                      ||]
+
+                    onSuccess :: Code Q a -> Code Q Int# -> Code Q (Either ParseError a)
+                    onSuccess valC posC = case mSkipFn of
+                      Nothing -> checkEof valC posC
+                      Just skipFn ->
+                        let skipCall :: Code Q Int#
+                            skipCall = callStateName skipFn [unTypeCode posC, unTypeCode posC]
+                         in [||
+                            case $$skipCall of
+                              finalPos -> $$(checkEof valC [||finalPos||])
+                            ||]
+
+                    body :: Code Q (Either ParseError a)
+                    body =
+                      bindLetRec
+                        decls
+                        ( matchResBoxed
+                            startCall
+                            (\fo fe -> [||Left $$(backendColdError (liftTyped srcName) ownerCode baseStartCode fo fe [||errTable||])||])
+                            onSuccess
+                        )
+                unTypeCode body
+          )
+  ||]
 
 generateFusedPrefixParser ::
   forall s a.
@@ -222,196 +386,116 @@ generateFusedPrefixParserWithName ::
   String ->
   FusedGrammar StagedAct s a ->
   Code Q (s -> Either ParseError (a, s))
-generateFusedPrefixParserWithName backend srcName fg =
-  unsafeCodeCoerce $ buildParserExp backend ModePrefix (LitE (StringL srcName)) fg
+generateFusedPrefixParserWithName InputBackend{..} srcName fg =
+  [||
+  let errTable = $$(liftErrorTable fg.fusedErrorTable)
+   in \inp ->
+        $$( backendWithBuf [||inp||] $ \ownerCode bufCode baseStartCode endCode ->
+              unsafeCodeCoerce $ do
+                let env =
+                      CGEnv
+                        { envEnd = endCode
+                        , envReadByte = backendReadByte bufCode
+                        , envSlice = backendSlice ownerCode
+                        , envParseInt = backendParseInt bufCode
+                        , envGrammar = fg
+                        }
+                (startFn, decls) <- flip evalStateT (CGState M.empty [] 0) $ do
+                  sFn <- ensureNTEntry env (unNTId fg.fusedStart)
+                  ds <- gets (reverse . cgDecls)
+                  pure (sFn, ds)
 
--- | Count how many mutually recursive state functions codegen produces for a fused grammar
--- (useful for code-size diagnostics matching @flap@ Table 1).
+                let startCall :: Code Q (ParseRes# a)
+                    startCall = callStateName startFn [unTypeCode baseStartCode, unTypeCode baseStartCode]
+                    body :: Code Q (Either ParseError (a, s))
+                    body =
+                      bindLetRec
+                        decls
+                        ( matchResBoxed
+                            startCall
+                            (\fo fe -> [||Left $$(backendColdError (liftTyped srcName) ownerCode baseStartCode fo fe [||errTable||])||])
+                            (\v p -> [||Right ($$v, $$(backendDrop ownerCode p endCode))||])
+                        )
+                unTypeCode body
+          )
+  ||]
+
+-- | Count how many mutually recursive state functions codegen produces for a fused grammar.
 countFusedStates :: InputBackend s -> FusedGrammar StagedAct s a -> Q Int
-countFusedStates backend fg = do
-  ownerName <- newName "owner"
-  bufName <- newName "buf"
-  endName <- newName "end"
-  flip evalStateT (CGState M.empty [] 0) $ do
-    _ <- ensureNTEntry backend ownerName bufName endName fg (unNTId fg.fusedStart)
-    gets (M.size . cgStateNames)
-
--- | Build either a full-input or prefix fused parser TH 'Exp'.
-buildParserExp ::
-  forall s a.
-  InputBackend s ->
-  CodegenMode ->
-  Exp ->
-  FusedGrammar StagedAct s a ->
-  Q Exp
-buildParserExp backend mode srcNameExp fg = do
-  errTableName <- newName "errTable"
-  inpName <- newName "inp"
+countFusedStates InputBackend{..} fg = do
   ownerName <- newName "_owner"
   bufName <- newName "_buf"
-  baseStartName <- newName "_start0"
   endName <- newName "_end"
-  valName <- newName "resVal"
-  posName <- newName "resPos"
-  failOffName <- newName "failOff"
-  failErrName <- newName "failErr"
-  finalPosName <- newName "finalPos"
-
-  (startFnName, mSkipFnName, decls) <- flip evalStateT (CGState M.empty [] 0) $ do
-    sName <- ensureNTEntry backend ownerName bufName endName fg (unNTId fg.fusedStart)
-    mSkip <-
-      if mode == ModeFull && fg.fusedSkip /= RBot
-        then Just <$> ensureTrailingSkipEntry backend ownerName bufName endName fg
-        else pure Nothing
-    ds <- gets (reverse . cgDecls)
-    pure (sName, mSkip, ds)
-
-  let startCall = app (VarE startFnName) [VarE baseStartName, VarE baseStartName]
-      onSuccess = case mode of
-        ModePrefix ->
-          AppE
-            (ConE 'Right)
-            (TupE [Just (VarE valName), Just (backendDrop backend ownerName (VarE posName) (VarE endName))])
-        ModeFull ->
-          let checkEof pExp =
-                CaseE
-                  (app (VarE 'geInt#) [pExp, VarE endName])
-                  [ Match (intPrimPat 1) (NormalB (AppE (ConE 'Right) (VarE valName))) []
-                  , Match
-                      WildP
-                      ( NormalB
-                          ( AppE
-                              (ConE 'Left)
-                              (backendColdTrailingError backend srcNameExp ownerName (VarE baseStartName) pExp)
-                          )
-                      )
-                      []
-                  ]
-           in case mSkipFnName of
-                Nothing -> checkEof (VarE posName)
-                Just skipFn ->
-                  CaseE
-                    (app (VarE skipFn) [VarE posName, VarE posName])
-                    [ Match (VarP finalPosName) (NormalB (checkEof (VarE finalPosName))) []
-                    ]
-
-      dispatchBody =
-        LetE
-          decls
-          ( CaseE
-              startCall
-              [ Match
-                  (failPat failOffName failErrName)
-                  ( NormalB
-                      ( AppE
-                          (ConE 'Left)
-                          ( backendColdError
-                              backend
-                              srcNameExp
-                              ownerName
-                              (VarE baseStartName)
-                              (VarE failOffName)
-                              (VarE failErrName)
-                              (VarE errTableName)
-                          )
-                      )
-                  )
-                  []
-              , Match (okPat valName posName) (NormalB onSuccess) []
-              ]
-          )
-
-      innerLam =
-        LamE
-          [VarP inpName]
-          (backendWithBuf backend inpName ownerName bufName baseStartName endName dispatchBody)
-
-  pure $
-    LetE
-      [ValD (VarP errTableName) (NormalB (liftErrorTable fg.fusedErrorTable)) []]
-      innerLam
+  let ownerCode = unsafeCodeCoerce (pure (VarE ownerName))
+      bufCode = unsafeCodeCoerce (pure (VarE bufName))
+      env =
+        CGEnv
+          { envEnd = unsafeCodeCoerce (pure (VarE endName))
+          , envReadByte = backendReadByte bufCode
+          , envSlice = backendSlice ownerCode
+          , envParseInt = backendParseInt bufCode
+          , envGrammar = fg
+          }
+  flip evalStateT (CGState M.empty [] 0) $ do
+    _ <- ensureNTEntry env (unNTId fg.fusedStart)
+    gets (M.size . cgStateNames)
 
 -- ---------------------------------------------------------------------------
--- Entry-state builders
+-- Analysis Helpers
 -- ---------------------------------------------------------------------------
 
-ensureNTEntry ::
-  InputBackend s ->
-  Name ->
-  Name ->
-  Name ->
-  FusedGrammar StagedAct s a ->
-  Int ->
-  CGM Name
-ensureNTEntry backend ownerName bufName endName fg nid =
-  case IM.lookup nid fg.fusedNTs of
+seqIgnoresInput :: NTSeq StagedAct a r -> Bool
+seqIgnoresInput = \case
+  NTNil -> False
+  NTCons _ (NTMap SSnd _) -> True
+  NTCons _ _ -> False
+  NTMap act rest -> ignoresInput act || seqIgnoresInput rest
+  NTLoop _ _ -> False
+
+hasNextStep :: [(Int, Regex)] -> Regex -> Regex -> Bool
+hasNextStep active skipR rejR =
+  let allRs = map snd active <> [skipR | skipR /= RBot] <> [rejR | rejR /= RBot]
+      classes = charClassesMany allRs
+   in any
+        ( \c -> case BSet.firstByte c of
+            Nothing -> False
+            Just b -> any (\r -> deriv b r /= RBot) allRs
+        )
+        classes
+
+contNeedsR :: ContKind -> Bool
+contNeedsR = \case
+  ContNone -> False
+  ContReject -> False
+  ContSkip -> True
+  ContProd _ -> True
+
+-- ---------------------------------------------------------------------------
+-- Memoized State Entry & Emission (Typed Bodies!)
+-- ---------------------------------------------------------------------------
+
+ensureNTEntry :: CGEnv s a -> Int -> CGM Name
+ensureNTEntry env nid =
+  case IM.lookup nid env.envGrammar.fusedNTs of
     Nothing -> error ("Hasp.Codegen.Fused: missing NT #" <> show nid)
-    Just (SomeFusedNT FusedNT{fntProds, fntSkip, fntReject}) -> do
+    Just (SomeFusedNT FusedNT{fntProds, fntSkip, fntReject}) ->
       let initActive = [(idx, r) | (idx, FusedProd r _ _) <- zip [0 ..] fntProds, r /= RBot]
-          sk =
-            StateKey
-              { skOwner = OwnerNT nid
-              , skActive = initActive
-              , skSkip = fntSkip
-              , skReject = fntReject
-              , skCont = ContNone
-              }
-      ensureState backend ownerName bufName endName fg sk
+       in ensureState env (StateKey (OwnerNT nid) initActive fntSkip fntReject ContNone)
 
-ensureLoopEntry ::
-  InputBackend s ->
-  Name ->
-  Name ->
-  Name ->
-  FusedGrammar StagedAct s a ->
-  Int ->
-  CGM Name
-ensureLoopEntry backend ownerName bufName endName fg lid =
-  case IM.lookup lid fg.fusedLoops of
+ensureLoopEntry :: CGEnv s a -> Int -> CGM Name
+ensureLoopEntry env lid =
+  case IM.lookup lid env.envGrammar.fusedLoops of
     Nothing -> error ("Hasp.Codegen.Fused: missing Loop #" <> show lid)
     Just (SomeFusedLoop (FusedLoop _ _ prods skipR rejR)) ->
       let initActive = [(idx, r) | (idx, FusedProd r _ _) <- zip [0 ..] prods, r /= RBot]
-          sk =
-            StateKey
-              { skOwner = OwnerLoop lid
-              , skActive = initActive
-              , skSkip = skipR
-              , skReject = rejR
-              , skCont = ContNone
-              }
-       in ensureState backend ownerName bufName endName fg sk
+       in ensureState env (StateKey (OwnerLoop lid) initActive skipR rejR ContNone)
 
-ensureTrailingSkipEntry ::
-  InputBackend s ->
-  Name ->
-  Name ->
-  Name ->
-  FusedGrammar StagedAct s a ->
-  CGM Name
-ensureTrailingSkipEntry backend ownerName bufName endName fg =
-  let sk =
-        StateKey
-          { skOwner = OwnerTrailingSkip
-          , skActive = []
-          , skSkip = fg.fusedSkip
-          , skReject = RBot
-          , skCont = ContNone
-          }
-   in ensureState backend ownerName bufName endName fg sk
+ensureTrailingSkipEntry :: CGEnv s a -> CGM Name
+ensureTrailingSkipEntry env =
+  ensureState env (StateKey OwnerTrailingSkip [] env.envGrammar.fusedSkip RBot ContNone)
 
--- ---------------------------------------------------------------------------
--- Memoized State Function Emission
--- ---------------------------------------------------------------------------
-
-ensureState ::
-  InputBackend s ->
-  Name ->
-  Name ->
-  Name ->
-  FusedGrammar StagedAct s a ->
-  StateKey ->
-  CGM Name
-ensureState backend ownerName bufName endName fg sk = do
+ensureState :: CGEnv s a -> StateKey -> CGM Name
+ensureState env sk = do
   mExisting <- gets (M.lookup sk . cgStateNames)
   case mExisting of
     Just existingName -> pure existingName
@@ -427,96 +511,129 @@ ensureState backend ownerName bufName endName fg sk = do
           { cgStateNames = M.insert sk fnName st.cgStateNames
           , cgNextIdx = idx + 1
           }
-      bodyDecl <- emitStateDecl backend ownerName bufName endName fg fnName sk
+      bodyDecl <- case sk.skOwner of
+        OwnerTrailingSkip ->
+          mkStateFunD fnName False (contNeedsR sk.skCont) $ \_ startC mRC iC ->
+            emitStateBody
+              env
+              sk
+              (maybe startC id mRC)
+              iC
+              (\cont' r' -> emitTrailingSkipFinish env cont' startC r')
+              (\nextKey r' nextI -> do
+                nFn <- ensureState env nextKey
+                pure $
+                  callStateName
+                    nFn
+                    ([unTypeCode startC] <> [unTypeCode r' | contNeedsR nextKey.skCont] <> [unTypeCode nextI])
+              )
+        OwnerNT nid ->
+          case IM.lookup nid env.envGrammar.fusedNTs of
+            Nothing -> error ("Hasp.Codegen.Fused: missing NT #" <> show nid)
+            Just (SomeFusedNT fnt) ->
+              mkStateFunD fnName False (contNeedsR sk.skCont) $ \_ startC mRC iC ->
+                emitStateBody
+                  env
+                  sk
+                  (maybe startC id mRC)
+                  iC
+                  (\cont' r' -> emitNTFinish env nid fnt cont' startC r')
+                  (\nextKey r' nextI -> do
+                    nFn <- ensureState env nextKey
+                    pure $
+                      callStateName
+                        nFn
+                        ([unTypeCode startC] <> [unTypeCode r' | contNeedsR nextKey.skCont] <> [unTypeCode nextI])
+                  )
+        OwnerLoop lid ->
+          case IM.lookup lid env.envGrammar.fusedLoops of
+            Nothing -> error ("Hasp.Codegen.Fused: missing Loop #" <> show lid)
+            Just (SomeFusedLoop floop) ->
+              mkStateFunD fnName True (contNeedsR sk.skCont) $ \mAccC startC mRC iC ->
+                case mAccC of
+                  Nothing -> error "Hasp.Codegen.Fused: missing acc for OwnerLoop"
+                  Just accC ->
+                    emitStateBody
+                      env
+                      sk
+                      (maybe startC id mRC)
+                      iC
+                      (\cont' r' -> emitLoopFinish env lid floop cont' accC startC r')
+                      (\nextKey r' nextI -> do
+                        nFn <- ensureState env nextKey
+                        pure $
+                          callStateName
+                            nFn
+                            ( [unTypeCode accC, unTypeCode startC]
+                                <> [unTypeCode r' | contNeedsR nextKey.skCont]
+                                <> [unTypeCode nextI]
+                            )
+                      )
       modify' $ \st -> st{cgDecls = bodyDecl : st.cgDecls}
       pure fnName
 
-emitStateDecl ::
-  InputBackend s ->
-  Name ->
-  Name ->
-  Name ->
-  FusedGrammar StagedAct s a ->
-  Name ->
+-- | Fully typed state body generator parameterized over finish & next-call builders.
+emitStateBody ::
+  forall s a (repR :: RuntimeRep) (r :: TYPE repR).
+  CGEnv s a ->
   StateKey ->
-  CGM Dec
-emitStateDecl backend ownerName bufName endName fg fnName sk = do
-  mAccName <- case sk.skOwner of
-    OwnerLoop _ -> Just <$> lift (newName "acc")
-    _ -> pure Nothing
-  startName <- lift (newName "_s")
-  mRName <-
-    if contNeedsR sk.skCont
-      then Just <$> lift (newName "_r")
-      else pure Nothing
-  iName <- lift (newName "_i")
-  bName <- lift (newName "_b")
+  Code Q Int# -> -- curR#
+  Code Q Int# -> -- i#
+  (ContKind -> Code Q Int# -> CGM (Code Q r)) ->
+  (StateKey -> Code Q Int# -> Code Q Int# -> CGM (Code Q r)) ->
+  CGM (Code Q r)
+emitStateBody env sk curRC iC onFinish onCall = do
+  let nextIC = [||addInt# $$iC 1#||]
+  eofC <- onFinish sk.skCont curRC
 
-  let nextIExp = app (VarE 'addInt#) [VarE iName, intPrim 1]
-      curRExp = maybe (VarE startName) VarE mRName
-
-  eofExp <- emitFinish backend ownerName bufName endName fg sk.skOwner sk.skCont mAccName (VarE startName) curRExp
-
-  -- Compute character classes and classify each transition
   let allRs =
         map snd sk.skActive
           <> [sk.skSkip | sk.skSkip /= RBot]
           <> [sk.skReject | sk.skReject /= RBot]
       classes = charClassesMany allRs
-
-  classTargets <- mapM (classifyClass sk) classes
-
-  -- Merge classes that share the exact same Target!
-  let grouped :: [(Target, ByteSet)]
+      classTargets = map (classifyClass sk) classes
       grouped = M.toList $ M.fromListWith BSet.union [(t, cls) | (cls, t) <- classTargets]
 
-  dispatchExp <- case grouped of
-    [] -> pure eofExp
-    [(singleTarget, _)] ->
-      emitTarget backend ownerName bufName endName fg sk.skOwner mAccName (VarE startName) curRExp nextIExp eofExp singleTarget
+      emitT :: Target -> CGM (Code Q r)
+      emitT = \case
+        TargetFinish -> pure eofC
+        TargetInlineFinish newCont updR -> onFinish newCont (if updR then nextIC else curRC)
+        TargetCall nextKey updR -> onCall nextKey (if updR then nextIC else curRC) nextIC
+
+  dispatchC <- case grouped of
+    [] -> pure eofC
+    [(singleTarget, _)] -> emitT singleTarget
     _ -> do
-      -- Pick the target with the largest ByteSet (or TargetFinish on ties) as wildcard default
       let score (t, bs) = (BSet.size bs, t == TargetFinish)
           (defaultTarget, _) = maximumBy (comparing score) grouped
           explicitBranches =
             sortOn (\(_, bs) -> BSet.firstByte bs)
-              [ (t, bs)
-              | (t, bs) <- grouped
-              , t /= defaultTarget
-              ]
-      defaultExp <-
-        emitTarget backend ownerName bufName endName fg sk.skOwner mAccName (VarE startName) curRExp nextIExp eofExp defaultTarget
-      branchExps <-
-        mapM
-          ( \(t, bs) -> do
-              e <- emitTarget backend ownerName bufName endName fg sk.skOwner mAccName (VarE startName) curRExp nextIExp eofExp t
-              pure (bs, e)
-          )
-          explicitBranches
+              [(t, bs) | (t, bs) <- grouped, t /= defaultTarget]
+      defaultC <- emitT defaultTarget
+      branchCodes <- mapM (\(t, bs) -> (bs,) <$> emitT t) explicitBranches
       pure $
-        LetE
-          [ValD (VarP bName) (NormalB (backendReadByte backend bufName (VarE iName))) []]
-          (emitByteDispatch bName branchExps defaultExp)
+        unsafeCodeCoerce $ do
+          bName <- newName "_b"
+          bReadExp <- unTypeCode (env.envReadByte iC)
+          bodyExp <- unTypeCode (emitByteDispatch (unsafeCodeCoerce (pure (VarE bName))) branchCodes defaultC)
+          pure $ LetE [ValD (VarP bName) (NormalB bReadExp) []] bodyExp
 
-  let bodyExp =
+  pure $
+    unsafeCodeCoerce $ do
+      condE <- unTypeCode [||geInt# $$iC $$(env.envEnd)||]
+      eofE <- unTypeCode eofC
+      dispE <- unTypeCode dispatchC
+      pure $
         CaseE
-          (app (VarE 'geInt#) [VarE iName, VarE endName])
-          [ Match (intPrimPat 1) (NormalB eofExp) []
-          , Match WildP (NormalB dispatchExp) []
+          condE
+          [ Match (LitP (IntPrimL 1)) (NormalB eofE) []
+          , Match WildP (NormalB dispE) []
           ]
 
-      paramPats =
-        maybe [] (\a -> [strictVarP a]) mAccName
-          <> [VarP startName]
-          <> maybe [] (\r -> [VarP r]) mRName
-          <> [VarP iName]
-
-  pure $ FunD fnName [Clause paramPats (NormalB bodyExp) []]
-
-classifyClass :: StateKey -> ByteSet -> CGM (ByteSet, Target)
+classifyClass :: StateKey -> ByteSet -> (ByteSet, Target)
 classifyClass sk cls =
   case BSet.firstByte cls of
-    Nothing -> pure (cls, TargetFinish)
+    Nothing -> (cls, TargetFinish)
     Just b ->
       let active' =
             [ (pIdx, d)
@@ -527,7 +644,7 @@ classifyClass sk cls =
           !skipR' = if sk.skSkip == RBot then RBot else deriv b sk.skSkip
           !rejR' = if sk.skReject == RBot then RBot else deriv b sk.skReject
        in if null active' && skipR' == RBot && rejR' == RBot
-            then pure (cls, TargetFinish)
+            then (cls, TargetFinish)
             else
               let (cont', updatedR) = case [pIdx | (pIdx, r') <- active', nullable r'] of
                     (pIdx : _) -> (ContProd pIdx, True)
@@ -536,7 +653,7 @@ classifyClass sk cls =
                       | rejR' /= RBot && nullable rejR' -> (ContReject, False)
                       | otherwise -> (sk.skCont, False)
                in if not (hasNextStep active' skipR' rejR')
-                    then pure (cls, TargetInlineFinish cont' updatedR)
+                    then (cls, TargetInlineFinish cont' updatedR)
                     else
                       let nextKey =
                             StateKey
@@ -546,314 +663,174 @@ classifyClass sk cls =
                               , skReject = rejR'
                               , skCont = cont'
                               }
-                       in pure (cls, TargetCall nextKey updatedR)
-
-emitTarget ::
-  InputBackend s ->
-  Name ->
-  Name ->
-  Name ->
-  FusedGrammar StagedAct s a ->
-  StateOwner ->
-  Maybe Name ->
-  Exp -> -- start#
-  Exp -> -- curR#
-  Exp -> -- i# + 1#
-  Exp -> -- precomputed finishExp for TargetFinish
-  Target ->
-  CGM Exp
-emitTarget backend ownerName bufName endName fg owner mAccName startExp curRExp nextIExp finishCurExp = \case
-  TargetFinish -> pure finishCurExp
-  TargetInlineFinish newCont updatedR ->
-    let rExp' = if updatedR then nextIExp else curRExp
-     in emitFinish backend ownerName bufName endName fg owner newCont mAccName startExp rExp'
-  TargetCall nextKey updatedR -> do
-    nextFn <- ensureState backend ownerName bufName endName fg nextKey
-    let rExp' = if updatedR then nextIExp else curRExp
-        args =
-          maybe [] (\a -> [VarE a]) mAccName
-            <> [startExp]
-            <> [rExp' | contNeedsR nextKey.skCont]
-            <> [nextIExp]
-    pure $ app (VarE nextFn) args
+                       in (cls, TargetCall nextKey updatedR)
 
 -- ---------------------------------------------------------------------------
--- Emit Finish Action (when token scan completes or hits EOF / dead end)
+-- Typed Finish Handlers & NTSeq Emission (100% Code Q!)
 -- ---------------------------------------------------------------------------
 
-emitFinish ::
-  InputBackend s ->
-  Name ->
-  Name ->
-  Name ->
-  FusedGrammar StagedAct s a ->
-  StateOwner ->
+emitTrailingSkipFinish ::
+  CGEnv s a ->
   ContKind ->
-  Maybe Name ->
-  Exp -> -- start#
-  Exp -> -- matchEnd# (r#)
-  CGM Exp
-emitFinish backend ownerName bufName endName fg owner cont mAccName startExp endPosExp =
-  case owner of
-    OwnerTrailingSkip ->
-      case cont of
-        ContSkip -> do
-          skipEntry <- ensureTrailingSkipEntry backend ownerName bufName endName fg
-          pure $ app (VarE skipEntry) [endPosExp, endPosExp]
-        _ -> pure startExp
-    OwnerNT nid ->
-      case IM.lookup nid fg.fusedNTs of
-        Nothing -> error ("Hasp.Codegen.Fused.emitFinish: missing NT #" <> show nid)
-        Just _ ->
-          -- Use case on existential SomeFusedNT directly (no unsafeCoerce needed!)
-          emitNTFinish backend ownerName bufName endName fg nid cont startExp endPosExp
-    OwnerLoop lid ->
-      case mAccName of
-        Nothing -> error "Hasp.Codegen.Fused.emitFinish: missing acc for OwnerLoop"
-        Just accName ->
-          emitLoopFinish backend ownerName bufName endName fg lid cont accName startExp endPosExp
+  Code Q Int# ->
+  Code Q Int# ->
+  CGM (Code Q Int#)
+emitTrailingSkipFinish env cont startC endPosC = case cont of
+  ContSkip -> do
+    skipEntry <- ensureTrailingSkipEntry env
+    pure $ callStateName skipEntry [unTypeCode endPosC, unTypeCode endPosC]
+  _ -> pure startC
 
 emitNTFinish ::
-  InputBackend s ->
-  Name ->
-  Name ->
-  Name ->
-  FusedGrammar StagedAct s a ->
+  CGEnv s a ->
   Int ->
+  FusedNT StagedAct s r ->
   ContKind ->
-  Exp ->
-  Exp ->
-  CGM Exp
-emitNTFinish backend ownerName bufName endName fg nid cont startExp endPosExp =
-  case IM.lookup nid fg.fusedNTs of
-    Nothing -> error ("Hasp.Codegen.Fused: missing NT #" <> show nid)
-    Just (SomeFusedNT FusedNT{fntErrorId, fntProds, fntEps}) ->
-      case cont of
-        ContSkip -> do
-          entryFn <- ensureNTEntry backend ownerName bufName endName fg nid
-          pure $ app (VarE entryFn) [endPosExp, endPosExp]
-        ContNone -> emitEpsOrFail fntErrorId fntEps
-        ContReject -> emitEpsOrFail fntErrorId fntEps
-        ContProd pIdx ->
-          case drop pIdx fntProds of
-            (FusedProd _ payload tailSeq : _) -> do
-              tokValExp <- emitPayload backend ownerName bufName payload (seqIgnoresInput tailSeq) startExp endPosExp
-              emitNTSeq backend ownerName bufName endName fg tailSeq tokValExp endPosExp
-            [] -> error ("Hasp.Codegen.Fused: out-of-bounds prod index " <> show pIdx)
+  Code Q Int# ->
+  Code Q Int# ->
+  CGM (Code Q (ParseRes# r))
+emitNTFinish env nid FusedNT{fntErrorId, fntProds, fntEps} cont startC endPosC =
+  case cont of
+    ContSkip -> do
+      entryFn <- ensureNTEntry env nid
+      pure $ callStateName entryFn [unTypeCode endPosC, unTypeCode endPosC]
+    ContNone -> pure (emitEpsOrFail fntErrorId fntEps)
+    ContReject -> pure (emitEpsOrFail fntErrorId fntEps)
+    ContProd pIdx ->
+      case drop pIdx fntProds of
+        (FusedProd _ payload tailSeq : _) ->
+          let tokValC = emitPayload env payload (seqIgnoresInput tailSeq) startC endPosC
+           in emitNTSeq env tailSeq tokValC endPosC
+        [] -> error ("Hasp.Codegen.Fused: out-of-bounds prod index " <> show pIdx)
  where
-  emitEpsOrFail :: Int -> Maybe (StagedAct () r) -> CGM Exp
   emitEpsOrFail errId = \case
-    Nothing -> pure $ failExp startExp (intPrim errId)
-    Just epsAct -> do
-      epsVal <- lift $ unTypeCode (applyStaged epsAct [||()||])
-      pure $ okExp epsVal startExp
+    Nothing -> failCode startC (intPrimCode errId)
+    Just epsAct -> okCode (applyStaged epsAct [||()||]) startC
 
 emitLoopFinish ::
-  InputBackend s ->
-  Name ->
-  Name ->
-  Name ->
-  FusedGrammar StagedAct s a ->
+  CGEnv s a ->
   Int ->
+  FusedLoop StagedAct s acc ->
   ContKind ->
-  Name ->
-  Exp ->
-  Exp ->
-  CGM Exp
-emitLoopFinish backend ownerName bufName endName fg lid cont accName startExp endPosExp =
-  case IM.lookup lid fg.fusedLoops of
-    Nothing -> error ("Hasp.Codegen.Fused: missing Loop #" <> show lid)
-    Just (SomeFusedLoop (FusedLoop _ stepAct prods _ _)) ->
-      case cont of
-        ContSkip -> do
-          entryFn <- ensureLoopEntry backend ownerName bufName endName fg lid
-          pure $ app (VarE entryFn) [VarE accName, endPosExp, endPosExp]
-        ContNone -> pure $ okExp (VarE accName) startExp
-        ContReject -> pure $ okExp (VarE accName) startExp
-        ContProd pIdx ->
-          case drop pIdx prods of
-            (FusedProd _ payload tailSeq : _) -> do
-              tokValExp <- emitPayload backend ownerName bufName payload (seqIgnoresInput tailSeq) startExp endPosExp
-              itemName <- lift (newName "_item")
-              nextPosName <- lift (newName "_p")
-              failOffName <- lift (newName "_fo")
-              failErrName <- lift (newName "_fe")
-              seqExp <- emitNTSeq backend ownerName bufName endName fg tailSeq tokValExp endPosExp
-              entryFn <- ensureLoopEntry backend ownerName bufName endName fg lid
-              nextAccExp <- lift $ applyStagedExp stepAct (TupE [Just (VarE accName), Just (VarE itemName)])
-              pure $
-                CaseE
-                  seqExp
-                  [ Match (failPat failOffName failErrName) (NormalB (failExp (VarE failOffName) (VarE failErrName))) []
-                  , Match
-                      (okPat itemName nextPosName)
-                      (NormalB (app (VarE entryFn) [nextAccExp, VarE nextPosName, VarE nextPosName]))
-                      []
-                  ]
-            [] -> error ("Hasp.Codegen.Fused: out-of-bounds loop prod index " <> show pIdx)
+  Code Q acc ->
+  Code Q Int# ->
+  Code Q Int# ->
+  CGM (Code Q (ParseRes# acc))
+emitLoopFinish env lid (FusedLoop _ stepAct prods _ _) cont accC startC endPosC =
+  case cont of
+    ContSkip -> do
+      entryFn <- ensureLoopEntry env lid
+      pure $ callStateName entryFn [unTypeCode accC, unTypeCode endPosC, unTypeCode endPosC]
+    ContNone -> pure (okCode accC startC)
+    ContReject -> pure (okCode accC startC)
+    ContProd pIdx ->
+      case drop pIdx prods of
+        (FusedProd _ payload tailSeq : _) -> do
+          let tokValC = emitPayload env payload (seqIgnoresInput tailSeq) startC endPosC
+          seqC <- emitNTSeq env tailSeq tokValC endPosC
+          entryFn <- ensureLoopEntry env lid
+          pure $
+            matchRes
+              seqC
+              failCode
+              ( \itemC nextPosC ->
+                  let nextAccC = applyStaged stepAct [||($$accC, $$itemC)||]
+                   in callStateName entryFn [unTypeCode nextAccC, unTypeCode nextPosC, unTypeCode nextPosC]
+              )
+        [] -> error ("Hasp.Codegen.Fused: out-of-bounds loop prod index " <> show pIdx)
 
--- ---------------------------------------------------------------------------
--- Payload Extraction & NTSeq Emission (with Dead-Payload & Tail-Call Opts)
--- ---------------------------------------------------------------------------
-
+-- | 100% typed payload extraction (with dead-payload optimization).
 emitPayload ::
-  InputBackend s ->
-  Name ->
-  Name ->
+  CGEnv s a ->
   FusedPayload StagedAct s x ->
-  Bool -> -- True when the downstream NTSeq ignores its input!
-  Exp -> -- tokStart#
-  Exp -> -- tokEnd#
-  CGM Exp
-emitPayload backend ownerName bufName payload ignored startExp endPosExp
-  | ignored = pure (ConE '())
+  Bool -> -- True when downstream NTSeq statically ignores x
+  Code Q Int# ->
+  Code Q Int# ->
+  Code Q x
+emitPayload env payload ignored startC endPosC
+  | ignored = [||error "unreachable dead payload"||]
   | otherwise = case payload of
-      PayloadUnit -> pure (ConE '())
-      PayloadConst c -> lift $ unTypeCode (applyStaged c [||()||])
-      PayloadSlice -> pure (backendSlice backend ownerName startExp endPosExp)
-      PayloadWith f ->
-        let sliceExp = backendSlice backend ownerName startExp endPosExp
-         in lift $ applyStagedExp f sliceExp
-      PayloadInt -> pure (backendParseInt backend bufName startExp endPosExp)
+      PayloadUnit -> [||()||]
+      PayloadConst c -> applyStaged c [||()||]
+      PayloadSlice -> env.envSlice startC endPosC
+      PayloadWith f -> applyStaged f (env.envSlice startC endPosC)
+      PayloadInt -> env.envParseInt startC endPosC
 
-applyStagedExp :: StagedAct x y -> Exp -> Q Exp
-applyStagedExp SId e = pure e
-applyStagedExp (SConst c) _ = unTypeCode c
-applyStagedExp SFst (TupE [Just a, Just _]) = pure a
-applyStagedExp SSnd (TupE [Just _, Just b]) = pure b
-applyStagedExp (SComp g f) e = applyStagedExp f e >>= applyStagedExp g
-applyStagedExp (SFirst f) (TupE [Just a, Just b]) = do
-  a' <- applyStagedExp f a
-  pure (TupE [Just a', Just b])
-applyStagedExp (SSecond g) (TupE [Just a, Just b]) = do
-  b' <- applyStagedExp g b
-  pure (TupE [Just a, Just b'])
-applyStagedExp SSwap (TupE [Just a, Just b]) = pure (TupE [Just b, Just a])
-applyStagedExp act e =
-  unTypeCode (applyStaged act (unsafeCodeCoerce (pure e)))
-
+-- | 100% typed 'NTSeq' codegen preserving @x@ and @r@ statically!
 emitNTSeq ::
-  InputBackend s ->
-  Name ->
-  Name ->
-  Name ->
-  FusedGrammar StagedAct s a ->
+  CGEnv s a ->
   NTSeq StagedAct x r ->
-  Exp -> -- incoming value x
-  Exp -> -- current pos#
-  CGM Exp
-emitNTSeq backend ownerName bufName endName fg seq0 valExp posExp = case seq0 of
-  NTNil -> pure (okExp valExp posExp)
-  -- Tail-call optimization: `tok *>> nt` compiles directly to a tail call!
+  Code Q x ->
+  Code Q Int# ->
+  CGM (Code Q (ParseRes# r))
+emitNTSeq env seq0 valC posC = case seq0 of
+  NTNil -> pure (okCode valC posC)
+  -- Tail-call optimization: `tok *>> nt` -> direct tail call
   NTCons nid (NTMap SSnd NTNil) -> do
-    ntFn <- ensureNTEntry backend ownerName bufName endName fg (unNTId nid)
-    pure $ app (VarE ntFn) [posExp, posExp]
-  -- Tail-call optimization: `NTLoop lid NTNil` compiles directly to a tail call!
+    ntFn <- ensureNTEntry env (unNTId nid)
+    pure $ callStateName ntFn [unTypeCode posC, unTypeCode posC]
+  -- Tail-call optimization: `NTLoop lid NTNil` -> direct tail call
   NTLoop lid NTNil -> do
-    loopFn <- ensureLoopEntry backend ownerName bufName endName fg (unLoopId lid)
-    pure $ app (VarE loopFn) [valExp, posExp, posExp]
-  -- Discard incoming value immediately if followed by SSnd (zero tuple created!)
+    loopFn <- ensureLoopEntry env (unLoopId lid)
+    pure $ callStateName loopFn [unTypeCode valC, unTypeCode posC, unTypeCode posC]
+  -- Discard incoming value immediately when followed by SSnd (zero tuple!)
   NTCons nid (NTMap SSnd rest) -> do
-    ntFn <- ensureNTEntry backend ownerName bufName endName fg (unNTId nid)
-    xName <- lift (newName "_x")
-    pName <- lift (newName "_p")
-    foName <- lift (newName "_fo")
-    feName <- lift (newName "_fe")
-    contExp <- emitNTSeq backend ownerName bufName endName fg rest (VarE xName) (VarE pName)
-    pure $
-      CaseE
-        (app (VarE ntFn) [posExp, posExp])
-        [ Match (failPat foName feName) (NormalB (failExp (VarE foName) (VarE feName))) []
-        , Match (okPat xName pName) (NormalB contExp) []
-        ]
-  -- Discard parsed child value immediately if followed by SFst (e.g. `p <<* tok RP`)!
+    ntFn <- ensureNTEntry env (unNTId nid)
+    let callC = callNT nid ntFn posC
+    pure . matchRes callC failCode =<< do
+      -- Emit continuation parameterized by child result and position
+      xName <- lift (newName "_x")
+      pName <- lift (newName "_p")
+      contC <- emitNTSeq env rest (unsafeCodeCoerce (pure (VarE xName))) (unsafeCodeCoerce (pure (VarE pName)))
+      pure $ \xC pC ->
+        unsafeCodeCoerce $ do
+          xE <- unTypeCode xC
+          pE <- unTypeCode pC
+          cE <- unTypeCode contC
+          pure $ LetE [ValD (VarP xName) (NormalB xE) [], ValD (VarP pName) (NormalB pE) []] cE
+  -- Discard child result immediately when followed by SFst (e.g. `p <<* tok RP`)
   NTCons nid (NTMap SFst rest) -> do
-    ntFn <- ensureNTEntry backend ownerName bufName endName fg (unNTId nid)
+    ntFn <- ensureNTEntry env (unNTId nid)
+    let callC = callNT nid ntFn posC
     pName <- lift (newName "_p")
-    foName <- lift (newName "_fo")
-    feName <- lift (newName "_fe")
-    contExp <- emitNTSeq backend ownerName bufName endName fg rest valExp (VarE pName)
+    contC <- emitNTSeq env rest valC (unsafeCodeCoerce (pure (VarE pName)))
     pure $
-      CaseE
-        (app (VarE ntFn) [posExp, posExp])
-        [ Match (failPat foName feName) (NormalB (failExp (VarE foName) (VarE feName))) []
-        , Match (okWildValPat pName) (NormalB contExp) []
-        ]
+      matchResDiscard callC failCode $ \pC ->
+        unsafeCodeCoerce $ do
+          pE <- unTypeCode pC
+          cE <- unTypeCode contC
+          pure $ LetE [ValD (VarP pName) (NormalB pE) []] cE
   NTCons nid rest -> do
-    ntFn <- ensureNTEntry backend ownerName bufName endName fg (unNTId nid)
+    ntFn <- ensureNTEntry env (unNTId nid)
+    let callC = callNT nid ntFn posC
     xName <- lift (newName "_x")
     pName <- lift (newName "_p")
-    foName <- lift (newName "_fo")
-    feName <- lift (newName "_fe")
-    contExp <- emitNTSeq backend ownerName bufName endName fg rest (TupE [Just valExp, Just (VarE xName)]) (VarE pName)
+    contC <- emitNTSeq env rest [||($$valC, $$(unsafeCodeCoerce (pure (VarE xName))))||] (unsafeCodeCoerce (pure (VarE pName)))
     pure $
-      CaseE
-        (app (VarE ntFn) [posExp, posExp])
-        [ Match (failPat foName feName) (NormalB (failExp (VarE foName) (VarE feName))) []
-        , Match (okPat xName pName) (NormalB contExp) []
-        ]
-  NTMap act rest -> do
-    valExp' <- lift $ applyStagedExp act valExp
-    emitNTSeq backend ownerName bufName endName fg rest valExp' posExp
+      matchRes callC failCode $ \xC pC ->
+        unsafeCodeCoerce $ do
+          xE <- unTypeCode xC
+          pE <- unTypeCode pC
+          cE <- unTypeCode contC
+          pure $ LetE [ValD (VarP xName) (NormalB xE) [], ValD (VarP pName) (NormalB pE) []] cE
+  NTMap act rest ->
+    emitNTSeq env rest (applyStaged act valC) posC
   NTLoop lid rest -> do
-    loopFn <- ensureLoopEntry backend ownerName bufName endName fg (unLoopId lid)
-    accResName <- lift (newName "_accRes")
+    loopFn <- ensureLoopEntry env (unLoopId lid)
+    let callC = callLoop lid loopFn valC posC
+    accName <- lift (newName "_accRes")
     pName <- lift (newName "_p")
-    foName <- lift (newName "_fo")
-    feName <- lift (newName "_fe")
-    contExp <- emitNTSeq backend ownerName bufName endName fg rest (VarE accResName) (VarE pName)
+    contC <- emitNTSeq env rest (unsafeCodeCoerce (pure (VarE accName))) (unsafeCodeCoerce (pure (VarE pName)))
     pure $
-      CaseE
-        (app (VarE loopFn) [valExp, posExp, posExp])
-        [ Match (failPat foName feName) (NormalB (failExp (VarE foName) (VarE feName))) []
-        , Match (okPat accResName pName) (NormalB contExp) []
-        ]
-
--- ---------------------------------------------------------------------------
--- Optimal Byte & Range Dispatch Codegen
--- ---------------------------------------------------------------------------
-
-{- | Emit compact unboxed byte dispatch for a list of @(ByteSet, branchExp)@
-pairs plus a wildcard @defaultExp@.
-
-Strategy:
-  * If total explicit bytes across all non-default branches <= 16 (common for
-    punctuation/keywords like @{ } [ ] : , ( )@), emit a direct unboxed
-    @case b# of@ so GHC generates a tight comparison tree or jump table.
-  * Otherwise, emit a chain of unboxed unsigned range checks (@inRange# b# lo# hi#@
-    and @eqInt# b# c#@), binding shared branch bodies when a class has multiple ranges.
--}
-emitByteDispatch :: Name -> [(ByteSet, Exp)] -> Exp -> Exp
-emitByteDispatch bName branches defaultExp
-  | totalBytes <= 16 =
-      CaseE
-        (VarE bName)
-        ( [ Match (intPrimPat (fromIntegral w)) (NormalB branchExp) []
-          | (bs, branchExp) <- branches
-          , w <- BSet.toList bs
-          ]
-            <> [Match WildP (NormalB defaultExp) []]
-        )
-  | otherwise =
-      foldr (emitRangeBranch bName) defaultExp branches
+      matchRes callC failCode $ \aC pC ->
+        unsafeCodeCoerce $ do
+          aE <- unTypeCode aC
+          pE <- unTypeCode pC
+          cE <- unTypeCode contC
+          pure $ LetE [ValD (VarP accName) (NormalB aE) [], ValD (VarP pName) (NormalB pE) []] cE
  where
-  totalBytes = sum [BSet.size bs | (bs, _) <- branches]
+  callNT :: NTId y -> Name -> Code Q Int# -> Code Q (ParseRes# y)
+  callNT _ fn p = callStateName fn [unTypeCode p, unTypeCode p]
 
-emitRangeBranch :: Name -> (ByteSet, Exp) -> Exp -> Exp
-emitRangeBranch bName (bs, branchExp) fallbackExp =
-  foldr checkRange fallbackExp (BSet.toRanges bs)
- where
-  checkRange :: (Word8, Word8) -> Exp -> Exp
-  checkRange (lo, hi) nextExp
-    | lo == hi =
-        CaseE
-          (app (VarE 'eqInt#) [VarE bName, intPrim (fromIntegral lo)])
-          [ Match (intPrimPat 1) (NormalB branchExp) []
-          , Match WildP (NormalB nextExp) []
-          ]
-    | otherwise =
-        CaseE
-          (app (VarE 'inRange#) [VarE bName, intPrim (fromIntegral lo), intPrim (fromIntegral hi)])
-          [ Match (intPrimPat 1) (NormalB branchExp) []
-          , Match WildP (NormalB nextExp) []
-          ]
+  callLoop :: LoopId y -> Name -> Code Q y -> Code Q Int# -> Code Q (ParseRes# y)
+  callLoop _ fn v p = callStateName fn [unTypeCode v, unTypeCode p, unTypeCode p]

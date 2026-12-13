@@ -4,6 +4,9 @@
 {-# LANGUAGE UnboxedTuples #-}
 
 module Hasp.Runtime (
+  -- * Unboxed parser result type
+  ParseRes#,
+
   -- * ByteString buffer primitives
   withBSBuf,
   readByteAddr#,
@@ -77,6 +80,14 @@ import GHC.Exts (
  )
 import GHC.ForeignPtr (ForeignPtr (..), plusForeignPtr)
 import Hasp.Error (ErrorItem (..), ParseError, makeParseError)
+
+-- ---------------------------------------------------------------------------
+-- Unboxed parser result type
+-- ---------------------------------------------------------------------------
+
+-- | Zero-allocation unboxed result returned by generated fused parser workers:
+-- @(# (# failOffset#, errorSiteId# #) | (# value, nextOffset# #) #)@.
+type ParseRes# a = (# (# Int#, Int# #) | (# a, Int# #) #)
 
 -- ---------------------------------------------------------------------------
 -- Unboxed arithmetic / dispatch helpers (always inlined)
