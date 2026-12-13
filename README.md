@@ -148,23 +148,23 @@ expr = chainl1 term                                | parseArith = $$(compilePars
 
 ![Throughput vs. Haskell Parsing Libraries](docs/bench-haskell.svg)
 
-`hasp-fused` is **1.36×–4.37× faster than `flatparse`** across all 10 grammars, **2.5×–17.6× faster than `hasp-unfused`**, **5×–11× faster than `attoparsec`**, and **2.7×–43× faster than `megaparsec`**.
+`hasp-fused` is **1.28×–4.30× faster than `flatparse`** across all 10 grammars, **2.2×–17.1× faster than `hasp-unfused`**, **4.8×–10.2× faster than `attoparsec`**, **2.5×–40× faster than `megaparsec`**, **15×–79× faster than `alex+happy`**, and **16×–91× faster than `parsec`**.
 
 <details>
-<summary>Full Haskell latency &amp; throughput table</summary>
+<summary>Full Haskell latency &amp; throughput table (all 7 libraries × 10 grammars)</summary>
 
-| Benchmark | Input | `hasp-fused` | `flatparse` | `megaparsec` | `attoparsec` | `hasp-unfused` |
-|---|---:|---:|---:|---:|---:|---:|
-| **http** | 439 KB | **132.9 μs** (3,306 MB/s) | 404.2 μs (1,087 MB/s) | 985 μs (446 MB/s) | 893 μs (492 MB/s) | 884 μs (497 MB/s) |
-| **prom** | 394 KB | **236.9 μs** (1,663 MB/s) | 548.5 μs (718 MB/s) | 1,610 μs (245 MB/s) | 2,545 μs (155 MB/s) | 2,337 μs (169 MB/s) |
-| **json** | 78 KB | **49.3 μs** (1,581 MB/s) | 102.8 μs (759 MB/s) | 193 μs (404 MB/s) | 429 μs (182 MB/s) | 121 μs (645 MB/s) |
-| **csv** | 624 KB | **431.5 μs** (1,446 MB/s) | 619.9 μs (1,007 MB/s) | 1,279 μs (488 MB/s) | 2,576 μs (242 MB/s) | 3,847 μs (162 MB/s) |
-| **toml** | 268 KB | **264.3 μs** (1,013 MB/s) | 479.1 μs (559 MB/s) | 3,455 μs (78 MB/s) | 1,960 μs (137 MB/s) | 2,149 μs (125 MB/s) |
-| **pgn** | 256 KB | **368.2 μs** (695 MB/s) | 1,309.8 μs (195 MB/s) | 15,851 μs (16 MB/s) | 3,423 μs (75 MB/s) | 2,947 μs (87 MB/s) |
-| **ppm** | 269 KB | **427.3 μs** (629 MB/s) | 677.3 μs (397 MB/s) | 3,197 μs (84 MB/s) | 3,418 μs (79 MB/s) | 7,532 μs (36 MB/s) |
-| **sexp** | 262 KB | **550.0 μs** (477 MB/s) | 2,403.9 μs (109 MB/s) | 3,015 μs (87 MB/s) | 3,527 μs (74 MB/s) | 2,991 μs (88 MB/s) |
-| **dyck** | 30 KB | **131.0 μs** (231 MB/s) | 178.7 μs (169 MB/s) | 350 μs (86 MB/s) | 649 μs (47 MB/s) | 1,529 μs (20 MB/s) |
-| **arith** | 262 KB | **1,680 μs** (156 MB/s) | 2,644.6 μs (99 MB/s) | 9,702 μs (27 MB/s) | 10,493 μs (25 MB/s) | 10,787 μs (24 MB/s) |
+| Benchmark | Input | `hasp-fused` | `flatparse` | `megaparsec` | `attoparsec` | `hasp-unfused` | `alex+happy` | `parsec` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **http** | 439 KB | **142.9 μs** (3,075 MB/s) | 402.9 μs | 961.7 μs | 865.7 μs | 878.0 μs | 11,224 μs | 12,944 μs |
+| **prom** | 394 KB | **250.8 μs** (1,571 MB/s) | 539.2 μs | 1,572 μs | 2,561 μs | 2,311 μs | 13,425 μs | 21,608 μs |
+| **json** | 78 KB | **51.6 μs** (1,512 MB/s) | 81.6 μs | 183.1 μs | 419.0 μs | 111.9 μs | 2,094 μs | 2,553 μs |
+| **csv** | 624 KB | **454.1 μs** (1,374 MB/s) | 583.3 μs | 1,234 μs | 2,490 μs | 3,705 μs | 21,775 μs | 22,285 μs |
+| **toml** | 268 KB | **282.3 μs** (948 MB/s) | 481.3 μs | 3,448 μs | 1,954 μs | 2,056 μs | 11,838 μs | 18,914 μs |
+| **pgn** | 256 KB | **390.3 μs** (656 MB/s) | 1,321 μs | 15,676 μs | 3,325 μs | 2,853 μs | 11,820 μs | 14,342 μs |
+| **ppm** | 269 KB | **442.4 μs** (608 MB/s) | 616.5 μs | 3,114 μs | 3,115 μs | 7,577 μs | 19,949 μs | 19,521 μs |
+| **sexp** | 262 KB | **579.7 μs** (452 MB/s) | 2,490 μs | 3,057 μs | 3,498 μs | 2,879 μs | 12,980 μs | 14,017 μs |
+| **dyck** | 30 KB | **136.7 μs** (221 MB/s) | 186.2 μs | 336.5 μs | 656.2 μs | 1,491 μs | 3,405 μs | 2,241 μs |
+| **arith** | 262 KB | **1,769 μs** (148 MB/s) | 2,599 μs | 9,503 μs | 10,252 μs | 10,666 μs | 26,428 μs | 44,632 μs |
 
 </details>
 
@@ -172,7 +172,7 @@ expr = chainl1 term                                | parseArith = $$(compilePars
 
 ![Cross-Language Throughput Comparison](docs/bench-cross-lang.svg)
 
-`hasp-fused` beats Rust `httparse` on HTTP/1.1 (**1.20×**), matches C++ `simdjson` on JSON, beats `rust-csv` (**1.66×**) and `paguroidea` (**2.95×**) on CSV, beats Rust `winnow` on S-expressions (**1.41×**) and PPM (**1.17×**), and outperforms MetaOCaml `ocaml-flap` by **2.0×–7.8×** across all 6 shared grammars.
+Across all 10 grammars, `hasp-fused` beats Rust `httparse` on HTTP/1.1, beats both hand-written C and Rust `winnow` on Prometheus, PGN, and S-expressions, matches C++ `simdjson` on JSON and hand-written C on TOML, beats `rust-csv` and `paguroidea` on CSV, beats `winnow` on PPM, and outperforms MetaOCaml `ocaml-flap` by **1.9×–7.5×** across all 6 shared grammars.
 
 ---
 
