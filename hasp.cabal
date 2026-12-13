@@ -87,6 +87,7 @@ test-suite test
     CheckParsers
     ParsingTests
     Sexp
+    THHelpers
     TypingTests
   ghc-options:    -threaded -rtsopts -with-rtsopts=-N
   build-depends:
@@ -100,6 +101,7 @@ test-suite test
     , tasty-discover
     , tasty-hunit
     , tasty-rerun
+    , template-haskell
 
 benchmark bench
   import:         common-options
