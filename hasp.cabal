@@ -50,6 +50,7 @@ library
     Hasp.Char
     Hasp.Combinators
     Hasp.Ctx
+    Hasp.DGNF
     Hasp.Error
     Hasp.Examples.Dyck
     Hasp.Examples.LexStream
@@ -93,6 +94,7 @@ test-suite test
   main-is:            Main.hs
   other-modules:
     CheckParsers
+    DGNFTests
     ErrorTests
     ParsingTests
     PropertyTests
